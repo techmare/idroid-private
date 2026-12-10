@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "cpu_topo.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "commpage.h"
@@ -166,6 +167,7 @@ int main(int argc, char** argv) {
       closedir(d);
     }
   }
+  cpu_topo::init();
   shm::init();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();
