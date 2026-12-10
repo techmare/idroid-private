@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -74,6 +77,59 @@ static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
 
+
+// Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+static APerformanceHintManager* (*g_hint_mgr)(void);
+static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
+static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
+static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static int (*g_hint_notify_inc)(APerformanceHintSession*, int, int, const char*);
+static APerformanceHintSession* g_hint_session;
+static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate
+static int64_t g_last_boost_ns;
+static int64_t g_last_frame_ns;
+
+static int64_t mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void hint_init_for_tid(int32_t tid) {
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    g_hint_mgr = (APerformanceHintManager* (*)(void))dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
+    g_hint_create = (APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_createSession");
+    g_hint_update_target = (int (*)(APerformanceHintSession*, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
+    g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_notify_inc = (int (*)(APerformanceHintSession*, int, int, const char*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease");
+  }
+  if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
+  APerformanceHintManager* mgr = g_hint_mgr();
+  if (!mgr) return;
+  int64_t target = g_rate > 10.0f ? (int64_t)(1000000000.0 / g_rate) : g_hint_target_ns;
+  g_hint_target_ns = target;
+  g_hint_session = g_hint_create(mgr, &tid, 1, target);
+  if (g_hint_session) LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+}
+
+static void hint_notify_burst(const char* reason) {  // g_lock held
+  if (!g_hint_session || !g_hint_notify_inc) return;
+  int64_t now = mono_ns();
+  if (now - g_last_boost_ns < 80000000LL) return;  // throttle to <= 12.5 Hz
+  g_last_boost_ns = now;
+  g_hint_notify_inc(g_hint_session, 1 /* cpu */, 1 /* gpu */, reason);
+}
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
+// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -250,7 +306,10 @@ static void serve(int fd) {
       }
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
+      int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
+      if (g_last_frame_ns > 0 && t0 - g_last_frame_ns > 50000000LL) hint_notify_burst("idroid-frame");
+      g_last_frame_ns = t0;
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
@@ -263,6 +322,10 @@ static void serve(int fd) {
       } else {
         if (fence >= 0) close(fence);
         send_released(fd, p.c);
+      }
+      if (g_hint_session && g_hint_report_work) {
+        int64_t dt = mono_ns() - t0;
+        if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
       pthread_mutex_unlock(&g_lock);
       if (resized) tell_frame_size();
@@ -288,6 +351,10 @@ static void serve(int fd) {
 
 static void* listen_main(void* arg) {
   (void)arg;
+  setpriority(PRIO_PROCESS, 0, -8);
+  pthread_mutex_lock(&g_lock);
+  hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
@@ -353,6 +420,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
+  if (hz > 10.0f) {
+    g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+    if (g_hint_session && g_hint_update_target) g_hint_update_target(g_hint_session, g_hint_target_ns);
+  }
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
@@ -423,4 +494,13 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
   jlong size = (jlong)g_frame_width << 32 | (jlong)g_frame_height;
   pthread_mutex_unlock(&g_lock);
   return size;
+}
+
+// Signals an imminent CPU+GPU workload burst (e.g. touch start) via ADPF.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_hintBoost(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  hint_notify_burst("idroid-touch");
+  pthread_mutex_unlock(&g_lock);
 }
