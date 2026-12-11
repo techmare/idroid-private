@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -347,30 +348,45 @@ void on_exit(int status) {
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
-// memorystatus_get_level): the level rises as available memory falls, as XNU's does (the
-// level is the pressure, jetsam's business, not the headroom). iOS sheds processes itself
-// when memory runs out, lowest priority first; ikernel has no memorystatus daemon, and
-// until now the first thing to die under Android pressure was the panel app whole
+// memorystatus_get_level): XNU exposes available memory as a percentage of total memory
+// (0..100, falling as pressure rises; the base answered a constant 80). iOS sheds processes
+// itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
+// and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
-// MemAvailable and under pressure kills the guest processes iOS would shed first:
-// cameracaptured before all (its pipeline-creation storm can saturate the GPU host), then
-// on-demand extensions (widget and poster .appex processes, which launchd starts again
-// when asked).
-// Core daemons and foreground apps are never shed; other daemons only when pressure is
-// severe.
+// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
+// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
+// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
 namespace {
 
-bool core_comm(const char* comm) {
-  static const char* kCore[] = {"launchd",     "SpringBoard",   "backboardd",     "runningboardd",
-                                "configd",     "logd",          "tccd",           "securityd",
-                                "notifyd",     "distnoted",     "fseventsd",      "containermanagerd",
-                                "cfprefsd",    "lsd",           "trustd",         "timed",
-                                "powerd",      "UserEventAgent", "mDNSResponder", "audiomxd",
-                                "iconservicesagent", "pluginkitd", "fontservicesd"};
-  for (const char* c : kCore)
-    if (strncmp(comm, c, strlen(c)) == 0) return true;
+bool protected_daemon(const char* path, const char* comm) {
+  static constexpr std::string_view kProtectedPaths[] = {
+      "/usr/libexec/idroid-installd",
+      "/usr/libexec/idroid-dns",
+      "/usr/libexec/cameracaptured",
+  };
+  const std::string_view p(path);
+  for (std::string_view prot : kProtectedPaths)
+    if (p == prot) return true;
+  // Core system daemons matching fwprep's launchdCoreKeepLabels set.
+  static constexpr std::string_view kCore[] = {
+      "launchd",          "SpringBoard",     "backboardd",       "runningboardd",
+      "configd",          "logd",            "tccd",             "securityd",
+      "notifyd",          "distnoted",       "fseventsd",        "containermanagerd",
+      "cfprefsd",         "lsd",             "trustd",           "timed",
+      "powerd",           "powerexceptions", "UserEventAgent",   "mDNSResponder",
+      "audiomxd",         "iconservicesage", "pkd",              "fontservicesd",
+      "keybagd",          "usermanagerd",    "MobileFileIntegr", "apfs_iosd",
+      "syslogd",          "bluetoothd",      "wifid",            "WirelessRadioMa",
+      "PerfPowerServic",  "seld",            "aonsensed",        "dhcp6d",
+      "sntpd",            "ClarityBoard",    "checkerboard",     "idroid-installd",
+      "idroid-dns",       "cameracaptured",
+  };
+  const std::string_view c(comm);
+  for (std::string_view k : kCore)
+    if (c.starts_with(k)) return true;
   return false;
 }
 
@@ -396,8 +412,10 @@ void shed_under_pressure() {
     fclose(f);
   }
   if (total_kb <= 0) return;
-  const long pct = avail_kb * 100 / total_kb;
-  g->mem_level = pct >= 30 ? 20 : pct >= 20 ? 40 : pct >= 12 ? 65 : pct >= 7 ? 85 : 100;
+  long pct = avail_kb * 100 / total_kb;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  g->mem_level = static_cast<int32_t>(pct);
   if (pct >= 12) return;
   const bool severe = pct < 6;
 
@@ -413,17 +431,14 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      const std::string_view gp(p.path);
       int tier;
-      if (strcmp(p.path, "/usr/libexec/cameracaptured") == 0)
-        tier = -1;  // before extensions: left running it creates GPU pipelines hundreds
-                    // of times a second (each a host translation), which can saturate
-                    // gpu-host and starve backboardd under pressure; it is on-demand and
-                    // launchd starts it again when the Camera app asks
-      else if (strstr(p.path, ".appex/") != nullptr)
+      if (gp.find(".appex/") != std::string_view::npos)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !core_comm(p.comm) && strstr(p.path, ".app/") == nullptr &&
-               (strncmp(p.path, "/usr/libexec/", 13) == 0 || strncmp(p.path, "/System/Library/", 17) == 0))
-        tier = 1;  // a system daemon binary, never an app (foreground or system)
+      else if (severe && !protected_daemon(p.path, p.comm) &&
+               gp.find(".app/") == std::string_view::npos &&
+               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
       else
         continue;
       victims[n].pid = p.pid;
@@ -435,16 +450,17 @@ void shed_under_pressure() {
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. The cooldown is keyed by a hash of the full path in a wide ring, so a burst
-  // of distinct extensions cannot evict one another's entries and bypass it.
+  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
+  // and entries are recorded only after a successful kill.
+  constexpr int kCooldownCap = 512;
+  constexpr int64_t kCooldownNs = 20000000000LL;
   static struct {
     uint64_t hash;
     int64_t at_ns;
-  } shed[256];
-  static int shed_next;
+  } shed[kCooldownCap];
   const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = -1; tier <= 1 && killed < budget; ++tier) {
+  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
@@ -452,16 +468,26 @@ void shed_under_pressure() {
         vh ^= static_cast<uint8_t>(*s);
         vh *= 1099511628211ull;
       }
+      if (vh == 0) vh = 1;
       bool recent = false;
-      for (auto& s : shed)
-        if (s.hash == vh && now - s.at_ns < 20000000000LL) recent = true;
+      int free_slot = -1;
+      for (int j = 0; j < kCooldownCap; ++j) {
+        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+          recent = true;
+          break;
+        }
+        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+          free_slot = j;
+      }
       if (recent) continue;
-      shed[shed_next].hash = vh;
-      shed[shed_next].at_ns = now;
-      shed_next = (shed_next + 1) % 256;
+      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      ++killed;
+      if (free_slot >= 0) {
+        shed[free_slot].hash = vh;
+        shed[free_slot].at_ns = now;
+      }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
-      if (::kill(victims[i].host, SIGKILL) == 0) ++killed;
     }
   }
 }
