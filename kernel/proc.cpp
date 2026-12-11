@@ -361,7 +361,7 @@ int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
 namespace {
 
-bool protected_daemon(const char* path, const char* comm) {
+bool protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
@@ -370,23 +370,26 @@ bool protected_daemon(const char* path, const char* comm) {
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
     if (p == prot) return true;
-  // Core system daemons matching fwprep's launchdCoreKeepLabels set.
+  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
+  // full executable basename rather than 16-byte truncated p.comm (which would
+  // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
   static constexpr std::string_view kCore[] = {
-      "launchd",          "SpringBoard",     "backboardd",       "runningboardd",
-      "configd",          "logd",            "tccd",             "securityd",
-      "notifyd",          "distnoted",       "fseventsd",        "containermanagerd",
-      "cfprefsd",         "lsd",             "trustd",           "timed",
-      "powerd",           "powerexceptions", "UserEventAgent",   "mDNSResponder",
-      "audiomxd",         "iconservicesage", "pkd",              "fontservicesd",
-      "keybagd",          "usermanagerd",    "MobileFileIntegr", "apfs_iosd",
-      "syslogd",          "bluetoothd",      "wifid",            "WirelessRadioMa",
-      "PerfPowerServic",  "seld",            "aonsensed",        "dhcp6d",
-      "sntpd",            "ClarityBoard",    "checkerboard",     "idroid-installd",
-      "idroid-dns",       "cameracaptured",
+      "launchd",              "SpringBoard",         "backboardd",       "runningboardd",
+      "configd",              "logd",                "tccd",             "securityd",
+      "notifyd",              "distnoted",           "fseventsd",        "containermanagerd",
+      "cfprefsd",             "lsd",                 "trustd",           "timed",
+      "powerd",               "powerexceptionsd",    "UserEventAgent",   "mDNSResponder",
+      "audiomxd",             "iconservicesagent",   "pkd",              "fontservicesd",
+      "keybagd",              "usermanagerd",        "MobileFileIntegrity", "apfs_iosd",
+      "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
+      "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
+      "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
+      "idroid-dns",           "cameracaptured",
   };
-  const std::string_view c(comm);
   for (std::string_view k : kCore)
-    if (c.starts_with(k)) return true;
+    if (base == k) return true;
   return false;
 }
 
@@ -435,7 +438,7 @@ void shed_under_pressure() {
       int tier;
       if (gp.find(".appex/") != std::string_view::npos)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path, p.comm) &&
+      else if (severe && !protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
