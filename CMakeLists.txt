@@ -18,6 +18,7 @@ add_executable(ikernel
   kernel/loader.cpp
   kernel/commpage.cpp
   kernel/path.cpp
+  kernel/rlimit.cpp
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
