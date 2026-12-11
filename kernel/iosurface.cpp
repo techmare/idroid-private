@@ -273,6 +273,33 @@ void drop_global(uint32_t id) {
     if (s.used && s.dying && s.id == id) s.used = false;
 }
 
+// A surface gone from every process whose pixels the GPU's host still used at that last
+// release keeps its part of the surface RAM: the host writes its copy to the pixels as it
+// lets go of them, and the part is no surface's before that. That release has no one left to
+// come back for it, so a surface that finds no room asks here: every part the host has let go
+// of since is zeroed and free again.
+void reclaim(int fd) {
+  std::vector<uint32_t> ids;
+  {
+    shm::Hold h(g->lock);
+    for (const auto& s : g->s)
+      if (s.used && s.dying) ids.push_back(s.id);
+  }
+  for (uint32_t id : ids) {
+    if (!gpu::surface_gone(id)) continue;
+    shm::Hold h(g->lock);
+    for (auto& s : g->s) {
+      if (!s.used || !s.dying || s.id != id) continue;
+      // Under the lock: the part stays counted as taken until it is zeroed, so no surface
+      // is given it and writes it only to have this zero it.
+      fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(s.ram_at),
+                static_cast<off_t>(s.ram_len));
+      s.used = false;
+      break;
+    }
+  }
+}
+
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
 // plane (at least one).
 void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& out) {
@@ -406,10 +433,21 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       int ram_fd = -1;
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      const bool have_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      if (have_ram) {
+        bool room;
+        {
+          shm::Hold h(g->lock);
+          room = ram_room(ram_len, ram_size, &ram_at);
+        }
+        // Out of room: a surface that died while the GPU's host still used it may have been
+        // let go of since, and its part is then free (the host is asked outside the lock).
+        if (!room) reclaim(ram_fd);
+      }
+      bool in_ram = false;
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+        in_ram = have_ram && ram_room(ram_len, ram_size, &ram_at);
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
