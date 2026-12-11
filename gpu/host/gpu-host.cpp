@@ -435,7 +435,10 @@ struct GpuPerf {
 
   void report_cpu_work(int64_t dur_ns) {
     if (dur_ns <= 0) return;
-    std::lock_guard<std::mutex> hold(lock);
+    // Skip the sample if scan_and_register() is updating the session so the IRQ service
+    // thread never stalls waiting for /proc scans or Android binder calls.
+    std::unique_lock<std::mutex> hold(lock, std::try_to_lock);
+    if (!hold.owns_lock()) return;
     if (session && report_work) report_work(session, dur_ns);
   }
 };
