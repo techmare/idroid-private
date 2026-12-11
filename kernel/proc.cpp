@@ -352,8 +352,10 @@ void on_exit(int status) {
 // when memory runs out, lowest priority first; ikernel has no memorystatus daemon, and
 // until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
-// MemAvailable and under pressure kills the guest processes iOS would shed first: on-demand
-// extensions (widget and poster .appex processes, which launchd starts again when asked).
+// MemAvailable and under pressure kills the guest processes iOS would shed first:
+// cameracaptured before all (its pipeline-creation storm can saturate the GPU host), then
+// on-demand extensions (widget and poster .appex processes, which launchd starts again
+// when asked).
 // Core daemons and foreground apps are never shed; other daemons only when pressure is
 // severe.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
@@ -412,7 +414,12 @@ void shed_under_pressure() {
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       int tier;
-      if (strstr(p.path, ".appex/") != nullptr)
+      if (strcmp(p.path, "/usr/libexec/cameracaptured") == 0)
+        tier = -1;  // before extensions: left running it creates GPU pipelines hundreds
+                    // of times a second (each a host translation), which can saturate
+                    // gpu-host and starve backboardd under pressure; it is on-demand and
+                    // launchd starts it again when the Camera app asks
+      else if (strstr(p.path, ".appex/") != nullptr)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
       else if (severe && !core_comm(p.comm) && strstr(p.path, ".app/") == nullptr &&
                (strncmp(p.path, "/usr/libexec/", 13) == 0 || strncmp(p.path, "/System/Library/", 17) == 0))
@@ -437,7 +444,7 @@ void shed_under_pressure() {
   static int shed_next;
   const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  for (int tier = -1; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
