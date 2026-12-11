@@ -1589,9 +1589,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_ctl: {
       uint32_t cmd = static_cast<uint32_t>(a[0]);
       uint32_t qos = 0;
-      if (cmd == 0x100) {  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags)
-        // A priority encoding no QoS (qos 0) asks for no scheduling change - that is
-        // also the case when flags request only other properties.
+      if (cmd == 0x100 && (a[3] & 0x1)) {  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags): WORKQ_SET_SELF_QOS_FLAG
         qos = cpu_topo::qos_from_pthread_priority(a[1]);
       }
       // The obsolete BSDTHREAD_CTL_SET_QOS (0x10) is not honored: no current guest

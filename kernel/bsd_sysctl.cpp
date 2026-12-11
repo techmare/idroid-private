@@ -151,7 +151,7 @@ const Entry kEntries[] = {
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
-    {"hw.perflevel1.name", {0}, [] { return str(cpu_topo::info().heterogeneous ? "Efficiency" : ""); }},
+    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
     {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
@@ -203,18 +203,26 @@ const Entry kEntries[] = {
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
+bool entry_visible(const Entry& e) {
+  return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
+}
+
 const Entry* by_name(const char* n, size_t len) {
   for (const auto& e : kEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0)
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
 const Entry* by_oid(const int* oid, unsigned n) {
-  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount)
-    return &kEntries[oid[0] - kSyntheticBase];
+  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount) {
+    const Entry& e = kEntries[oid[0] - kSyntheticBase];
+    return entry_visible(e) ? &e : nullptr;
+  }
   if (n != 2) return nullptr;
   for (const auto& e : kEntries)
-    if (e.oid[0] == oid[0] && e.oid[1] == oid[1]) return &e;
+    if (e.oid[0] == oid[0] && e.oid[1] == oid[1])
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
