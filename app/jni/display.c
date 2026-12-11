@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  // cpu_set_t / sched_setaffinity below
+#endif
 
 // The app's end of the display link (kernel/display_link.h): the panel's pictures arrive as
 // AHardwareBuffers the GPU drew into, and each becomes the buffer of a layer over the panel's
@@ -10,8 +13,10 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -85,11 +90,8 @@ static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
-static int (*g_hint_notify_inc)(APerformanceHintSession*, int, int, const char*);
 static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate
-static int64_t g_last_boost_ns;
-static int64_t g_last_frame_ns;
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -108,8 +110,6 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
-    g_hint_notify_inc = (int (*)(APerformanceHintSession*, int, int, const char*))
-        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease");
   }
   if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
   APerformanceHintManager* mgr = g_hint_mgr();
@@ -120,13 +120,9 @@ static void hint_init_for_tid(int32_t tid) {
   if (g_hint_session) LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
 }
 
-static void hint_notify_burst(const char* reason) {  // g_lock held
-  if (!g_hint_session || !g_hint_notify_inc) return;
-  int64_t now = mono_ns();
-  if (now - g_last_boost_ns < 80000000LL) return;  // throttle to <= 12.5 Hz
-  g_last_boost_ns = now;
-  g_hint_notify_inc(g_hint_session, 1 /* cpu */, 1 /* gpu */, reason);
-}
+// No workload-increase call: APerformanceHint_notifyWorkloadIncrease is not in the public
+// NDK API (no such symbol in performance_hint.h), so bursts are left to the session's own
+// reporting and the thread's priority/placement below.
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
 // iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
@@ -308,8 +304,6 @@ static void serve(int fd) {
     } else if (p.magic == kDisplayFrame) {
       int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
-      if (g_last_frame_ns > 0 && t0 - g_last_frame_ns > 50000000LL) hint_notify_burst("idroid-frame");
-      g_last_frame_ns = t0;
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
@@ -349,9 +343,68 @@ static void serve(int fd) {
   LOGI("display link: the host is gone");
 }
 
+// Pins the calling thread to the performance clusters (every cpufreq policy faster than
+// the slowest by 10%), when there are at least four of those CPUs; a homogeneous host is
+// left alone. The mask is intersected with the thread's inherited affinity.
+static void pin_to_perf_cores(void) {
+  struct { long khz; cpu_set_t mask; } pols[16];
+  int npol = 0;
+  long min_khz = 0, max_khz = 0;
+  DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
+  if (!d) return;
+  struct dirent* e;
+  while ((e = readdir(d)) != NULL && npol < 16) {
+    if (strncmp(e->d_name, "policy", 6) != 0) continue;
+    char path[256], buf[256];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+    FILE* f = fopen(path, "r");
+    if (!f) continue;
+    long khz = 0;
+    if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+    fclose(f);
+    if (khz <= 0) continue;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+    f = fopen(path, "r");
+    if (!f) continue;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    pols[npol].khz = khz;
+    CPU_ZERO(&pols[npol].mask);
+    const char* p = buf;
+    while (*p) {
+      while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+      if (!*p) break;
+      char* end = NULL;
+      long a = strtol(p, &end, 10);
+      if (end == p) break;
+      p = end;
+      long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+      if (end > p) p = end;
+      for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &pols[npol].mask);
+    }
+    if (CPU_COUNT(&pols[npol].mask) == 0) continue;
+    if (min_khz == 0 || khz < min_khz) min_khz = khz;
+    if (khz > max_khz) max_khz = khz;
+    ++npol;
+  }
+  closedir(d);
+  if (npol < 2 || max_khz <= min_khz + min_khz / 10) return;
+  cpu_set_t want;
+  CPU_ZERO(&want);
+  for (int i = 0; i < npol; ++i)
+    if (pols[i].khz > min_khz + min_khz / 20) CPU_OR(&want, &want, &pols[i].mask);
+  if (CPU_COUNT(&want) < 4) return;
+  cpu_set_t cur, eff;
+  if (sched_getaffinity(0, sizeof cur, &cur) != 0) return;
+  CPU_AND(&eff, &want, &cur);
+  if (CPU_COUNT(&eff) > 0) sched_setaffinity(0, sizeof eff, &eff);
+}
+
 static void* listen_main(void* arg) {
   (void)arg;
   setpriority(PRIO_PROCESS, 0, -8);
+  pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
   hint_init_for_tid((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
@@ -496,11 +549,3 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
   return size;
 }
 
-// Signals an imminent CPU+GPU workload burst (e.g. touch start) via ADPF.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_hintBoost(JNIEnv* env, jclass cls) {
-  (void)env;
-  (void)cls;
-  pthread_mutex_lock(&g_lock);
-  hint_notify_burst("idroid-touch");
-  pthread_mutex_unlock(&g_lock);
-}

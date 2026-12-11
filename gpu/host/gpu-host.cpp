@@ -271,7 +271,8 @@ struct GpuPerf {
   using CreateFn = void* (*)(void*, const int32_t*, size_t, int64_t);
   using SetThreadsFn = int (*)(void*, const int32_t*, size_t);
   using ReportFn = int (*)(void*, int64_t);
-  using NotifyIncFn = int (*)(void*, int, int, const char*);
+  // No workload-increase call: APerformanceHint_notifyWorkloadIncrease is not in the
+  // public NDK API (absent from performance_hint.h), so no such pointer is resolved.
 
   bool has_p_cores = false;
   int p_cpus = 0;
@@ -280,13 +281,12 @@ struct GpuPerf {
   CreateFn create_sess = nullptr;
   SetThreadsFn set_threads = nullptr;
   ReportFn report_work = nullptr;
-  NotifyIncFn notify_inc = nullptr;
+
   void* session = nullptr;
   std::mutex lock;
   std::vector<int32_t> tracked_tids;
   int32_t service_tid = 0;
-  int64_t last_present_ns = 0;
-  int64_t last_boost_ns = 0;
+
 
   static int64_t mono_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -300,7 +300,6 @@ struct GpuPerf {
     create_sess = reinterpret_cast<CreateFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_createSession"));
     set_threads = reinterpret_cast<SetThreadsFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads"));
     report_work = reinterpret_cast<ReportFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration"));
-    notify_inc = reinterpret_cast<NotifyIncFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease"));
 
     // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
     struct Pol { long max_khz; cpu_set_t mask; int count; };
@@ -386,10 +385,10 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.comp", 15) == 0) {
-          boost_tid(tid, 4, false);  // keep background shader compiles below render priority
-        } else if (strncmp(comm, "reims-vgpu.disp", 15) == 0 || strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
-                   strncmp(comm, "reims-vgpu.grap", 15) == 0 || strncmp(comm, "reims-vgpu.ctrl", 15) == 0) {
+        // reims-vgpu.comp (shader-compile workers) is deliberately left alone: neither
+        // the render priority/pinning nor a session seat belongs to background compiles.
+        if (strncmp(comm, "reims-vgpu.disp", 15) == 0 || strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
+            strncmp(comm, "reims-vgpu.grap", 15) == 0 || strncmp(comm, "reims-vgpu.ctrl", 15) == 0) {
           boost_tid(tid, -8, true);
           tids.push_back(tid);
         }
@@ -398,27 +397,20 @@ struct GpuPerf {
     }
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
-    if (tids.empty() || tids == tracked_tids) return;
-    tracked_tids = tids;
+    if (tids.empty()) return;
+    const bool changed = tids != tracked_tids;
+    if (changed) tracked_tids = tids;
     if (!get_mgr || !create_sess) return;
+    // A failed create is retried on the next scan: returning on an unchanged thread set
+    // would otherwise suppress every later attempt for this process's lifetime.
     if (!session) {
       void* mgr = get_mgr();
       if (mgr) {
         session = create_sess(mgr, tracked_tids.data(), tracked_tids.size(), 8333333LL);
         if (session) say("ADPF hint session active for %zu GPU/display threads (P-cores=%d)", tracked_tids.size(), p_cpus);
       }
-    } else if (set_threads) {
+    } else if (changed && set_threads) {
       set_threads(session, tracked_tids.data(), tracked_tids.size());
-    }
-  }
-
-  void on_present_begin(int64_t now_ns) {
-    std::lock_guard<std::mutex> hold(lock);
-    const bool burst = (last_present_ns > 0 && now_ns - last_present_ns > 50000000LL);
-    last_present_ns = now_ns;
-    if (burst && session && notify_inc && now_ns - last_boost_ns >= 80000000LL) {
-      last_boost_ns = now_ns;
-      notify_inc(session, 1, 1, "idroid-present");
     }
   }
 
@@ -2886,19 +2878,20 @@ class Host {
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     const int64_t present_t0 = GpuPerf::mono_ns();
-    perf_.on_present_begin(present_t0);
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
+    // Report this thread's own work (posting the present), not the copy wait below: the
+    // wait is the device's time (up to kPresentDrawnMs), not this thread's.
+    perf_.on_present_done(GpuPerf::mono_ns() - present_t0);
     if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     copies_.erase(pending);
-    perf_.on_present_done(GpuPerf::mono_ns() - present_t0);
     return kIOReturnSuccess;
   }
 
