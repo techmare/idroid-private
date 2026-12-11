@@ -120,9 +120,8 @@ static void hint_init_for_tid(int32_t tid) {
   if (g_hint_session) LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
 }
 
-// No workload-increase call: APerformanceHint_notifyWorkloadIncrease is not in the public
-// NDK API (no such symbol in performance_hint.h), so bursts are left to the session's own
-// reporting and the thread's priority/placement below.
+// This revision uses the Android 13+ work-duration session API and omits the
+// Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
 // iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.

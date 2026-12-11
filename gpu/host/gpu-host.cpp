@@ -269,16 +269,18 @@ bool peer_gone(int fd) {
 struct GpuPerf {
   using MgrFn = void* (*)();
   using CreateFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+  using CloseFn = void (*)(void*);
   using SetThreadsFn = int (*)(void*, const int32_t*, size_t);
   using ReportFn = int (*)(void*, int64_t);
-  // No workload-increase call: APerformanceHint_notifyWorkloadIncrease is not in the
-  // public NDK API (absent from performance_hint.h), so no such pointer is resolved.
+  // This revision uses the Android 13+ work-duration session API and omits the
+  // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 
   bool has_p_cores = false;
   int p_cpus = 0;
   cpu_set_t p_mask{};
   MgrFn get_mgr = nullptr;
   CreateFn create_sess = nullptr;
+  CloseFn close_sess = nullptr;
   SetThreadsFn set_threads = nullptr;
   ReportFn report_work = nullptr;
 
@@ -298,6 +300,7 @@ struct GpuPerf {
     // Resolve ADPF symbols dynamically (Android 13+/14+/15+); harmless no-op on older Android.
     get_mgr = reinterpret_cast<MgrFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_getManager"));
     create_sess = reinterpret_cast<CreateFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_createSession"));
+    close_sess = reinterpret_cast<CloseFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession"));
     set_threads = reinterpret_cast<SetThreadsFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads"));
     report_work = reinterpret_cast<ReportFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration"));
 
@@ -385,10 +388,12 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        // reims-vgpu.comp (shader-compile workers) is deliberately left alone: neither
-        // the render priority/pinning nor a session seat belongs to background compiles.
-        if (strncmp(comm, "reims-vgpu.disp", 15) == 0 || strncmp(comm, "reims-vgpu.wind", 15) == 0 ||
-            strncmp(comm, "reims-vgpu.grap", 15) == 0 || strncmp(comm, "reims-vgpu.ctrl", 15) == 0) {
+        // Only boost actual display/submit/completion threads. Never match "reims-vgpu.grap":
+        // Linux truncates /proc/self/task/*/comm to 15 bytes, so the background shader
+        // compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix and must
+        // stay out of render scheduling and the ADPF session.
+        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+            strncmp(comm, "m2v-complete", 12) == 0) {
           boost_tid(tid, -8, true);
           tids.push_back(tid);
         }
@@ -398,23 +403,37 @@ struct GpuPerf {
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
     if (tids.empty()) return;
-    const bool changed = tids != tracked_tids;
-    if (changed) tracked_tids = tids;
     if (!get_mgr || !create_sess) return;
-    // A failed create is retried on the next scan: returning on an unchanged thread set
-    // would otherwise suppress every later attempt for this process's lifetime.
+    // Commit tracked_tids only after Android accepts the list so a transient failure
+    // (e.g. a thread exiting mid-scan) is retried on the next scan. On Android 13 where
+    // setThreads is absent, replace the session when membership changes.
     if (!session) {
       void* mgr = get_mgr();
       if (mgr) {
-        session = create_sess(mgr, tracked_tids.data(), tracked_tids.size(), 8333333LL);
-        if (session) say("ADPF hint session active for %zu GPU/display threads (P-cores=%d)", tracked_tids.size(), p_cpus);
+        session = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
+        if (session) {
+          tracked_tids = tids;
+          say("ADPF hint session active for %zu GPU/display threads (P-cores=%d)", tracked_tids.size(), p_cpus);
+        }
       }
-    } else if (changed && set_threads) {
-      set_threads(session, tracked_tids.data(), tracked_tids.size());
+    } else if (tids != tracked_tids) {
+      if (set_threads) {
+        if (set_threads(session, tids.data(), tids.size()) == 0) tracked_tids = tids;
+      } else if (close_sess) {
+        void* mgr = get_mgr();
+        if (mgr) {
+          void* next = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
+          if (next) {
+            close_sess(session);
+            session = next;
+            tracked_tids = tids;
+          }
+        }
+      }
     }
   }
 
-  void on_present_done(int64_t dur_ns) {
+  void report_cpu_work(int64_t dur_ns) {
     if (dur_ns <= 0) return;
     std::lock_guard<std::mutex> hold(lock);
     if (session && report_work) report_work(session, dur_ns);
@@ -956,6 +975,7 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      const int64_t work_t0 = GpuPerf::mono_ns();
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -994,25 +1014,28 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::lock_guard<std::mutex> hold(lock_);
-      bool completed = false;
-      for (auto& [id, c] : clients_) {
-        bool client_woke = false;
-        for (Queue& q : c->queues) {
-          volatile uint8_t* complete = region_ + q.create.complete_offset;
-          uint64_t producer = load64(complete + kProducer);
-          if (g_verbose) note_posted(*c, q);
-          if (producer == q.last_producer) continue;
-          completed |= note_completed(*c, q, complete, producer);
-          q.last_producer = producer;
-          if (producer != load64(complete + kConsumer)) {
-            c->wakes++;
-            client_woke = true;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        bool completed = false;
+        for (auto& [id, c] : clients_) {
+          bool client_woke = false;
+          for (Queue& q : c->queues) {
+            volatile uint8_t* complete = region_ + q.create.complete_offset;
+            uint64_t producer = load64(complete + kProducer);
+            if (g_verbose) note_posted(*c, q);
+            if (producer == q.last_producer) continue;
+            completed |= note_completed(*c, q, complete, producer);
+            q.last_producer = producer;
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              client_woke = true;
+            }
           }
+          if (client_woke) c->wakes_changed.notify_all();
         }
-        if (client_woke) c->wakes_changed.notify_all();
+        if (completed) queues_changed_.notify_all();
       }
-      if (completed) queues_changed_.notify_all();
+      perf_.report_cpu_work(GpuPerf::mono_ns() - work_t0);
     }
   }
 
@@ -2877,15 +2900,11 @@ class Host {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
-    const int64_t present_t0 = GpuPerf::mono_ns();
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
-    // Report this thread's own work (posting the present), not the copy wait below: the
-    // wait is the device's time (up to kPresentDrawnMs), not this thread's.
-    perf_.on_present_done(GpuPerf::mono_ns() - present_t0);
     if (copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; }))
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
