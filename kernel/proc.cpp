@@ -86,6 +86,8 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
+                                   // so forks and other processes read pid 1's live value)
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -220,6 +222,7 @@ void* shared_slot(const char* name, size_t size) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
+  g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
   Proc& p = g->procs[0];
@@ -344,16 +347,16 @@ void on_exit(int status) {
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
-// memorystatus_get_level). iOS sheds processes itself when memory runs out, lowest priority
-// first; ikernel has no memorystatus daemon, and until now the first thing to die under
-// Android pressure was the panel app whole (LMK-killed, every guest process in it). So pid
-// 1, from poll_children, watches the host's MemAvailable and under pressure kills the guest
-// processes iOS would shed first: on-demand extensions (widget and poster .appex processes,
-// which launchd starts again when asked). Core daemons are never shed; other daemons only
-// when pressure is severe. 80 until the first look, as this level always answered.
-std::atomic<int32_t> g_mem_level{80};
-
-int32_t memorystatus_level() { return g_mem_level.load(); }
+// memorystatus_get_level): the level rises as available memory falls, as XNU's does (the
+// level is the pressure, jetsam's business, not the headroom). iOS sheds processes itself
+// when memory runs out, lowest priority first; ikernel has no memorystatus daemon, and
+// until now the first thing to die under Android pressure was the panel app whole
+// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
+// MemAvailable and under pressure kills the guest processes iOS would shed first: on-demand
+// extensions (widget and poster .appex processes, which launchd starts again when asked).
+// Core daemons and foreground apps are never shed; other daemons only when pressure is
+// severe.
+int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
 namespace {
 
@@ -374,7 +377,12 @@ void shed_under_pressure() {
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
-  if (now - last_ns.exchange(now) < 1000000000LL) return;
+  // Claim this second's look only when actually taking it: poll_children runs on every
+  // process event, and stamping the time on every call would push the next look out forever
+  // exactly while events churn.
+  int64_t last = last_ns.load();
+  if (now - last < 1000000000LL) return;
+  if (!last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = 0;
   if (FILE* f = fopen("/proc/meminfo", "r")) {
@@ -387,7 +395,7 @@ void shed_under_pressure() {
   }
   if (total_kb <= 0) return;
   const long pct = avail_kb * 100 / total_kb;
-  g_mem_level = pct >= 30 ? 20 : pct >= 20 ? 40 : pct >= 12 ? 65 : pct >= 7 ? 85 : 100;
+  g->mem_level = pct >= 30 ? 20 : pct >= 20 ? 40 : pct >= 12 ? 65 : pct >= 7 ? 85 : 100;
   if (pct >= 12) return;
   const bool severe = pct < 6;
 
@@ -406,8 +414,9 @@ void shed_under_pressure() {
       int tier;
       if (strstr(p.path, ".appex/") != nullptr)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !core_comm(p.comm))
-        tier = 1;
+      else if (severe && !core_comm(p.comm) && strstr(p.path, ".app/") == nullptr &&
+               (strncmp(p.path, "/usr/libexec/", 13) == 0 || strncmp(p.path, "/System/Library/", 17) == 0))
+        tier = 1;  // a system daemon binary, never an app (foreground or system)
       else
         continue;
       victims[n].pid = p.pid;
@@ -419,25 +428,32 @@ void shed_under_pressure() {
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief.
+  // not relief. The cooldown is keyed by a hash of the full path in a wide ring, so a burst
+  // of distinct extensions cannot evict one another's entries and bypass it.
   static struct {
-    char path[128];
+    uint64_t hash;
     int64_t at_ns;
-  } shed[32];
+  } shed[256];
   static int shed_next;
+  const int budget = severe ? 16 : 8;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < 8; ++tier) {
-    for (int i = 0; i < n && killed < 8; ++i) {
+  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+    for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
+      uint64_t vh = 1469598103934665603ull;
+      for (const char* s = victims[i].path; *s; ++s) {
+        vh ^= static_cast<uint8_t>(*s);
+        vh *= 1099511628211ull;
+      }
       bool recent = false;
       for (auto& s : shed)
-        if (s.at_ns && strcmp(s.path, victims[i].path) == 0 && now - s.at_ns < 20000000000LL) recent = true;
+        if (s.hash == vh && now - s.at_ns < 20000000000LL) recent = true;
       if (recent) continue;
-      snprintf(shed[shed_next].path, sizeof shed[shed_next].path, "%s", victims[i].path);
+      shed[shed_next].hash = vh;
       shed[shed_next].at_ns = now;
-      shed_next = (shed_next + 1) % 32;
+      shed_next = (shed_next + 1) % 256;
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g_mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
       if (::kill(victims[i].host, SIGKILL) == 0) ++killed;
     }
   }
