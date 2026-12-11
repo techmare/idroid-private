@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "lock.h"
 
@@ -206,7 +207,6 @@ inline void sched_check_fork_locked() {
   if (g_sched_pid != pid) {
     g_sched_pid = pid;
     g_nthreads = 0;
-    g_proc_bg.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -303,12 +303,33 @@ inline void apply_tier(int8_t tier) {
   apply_effective_to(tid, eff_tier, base);
 }
 
+// Re-initializes the scheduling lock and per-thread table in a forked child before any
+// QoS lookup, carrying the forking thread's saved pre-QoS baseline so the child does
+// not inherit a locked futex or a temporarily narrowed QoS mask.
+inline void reset_after_fork(const cpu_set_t* parent_base) {
+  new (&g_sched_lock) Lock();
+  g_sched_pid = getpid();
+  g_nthreads = 0;
+  g_proc_bg.store(false, std::memory_order_relaxed);
+  if (!info().heterogeneous || !parent_base) return;
+  const int tid = static_cast<int>(gettid());
+  ThreadSched& s = g_threads[g_nthreads++];
+  s.tid = tid;
+  s.base = *parent_base;
+  s.req_tier = 1;
+  apply_effective_to(tid, 1, *parent_base);
+}
+
 // Updates process-wide backgrounding (PRIO_DARWIN_PROCESS, bsd/sys/resource.h):
 // preserves each peer thread's own baseline mask (captured before any narrowing) and
 // requested tier, clamping all threads to background while active and restoring each
 // thread's own requested tier when cleared.
 inline void set_process_background(bool bg) {
-  g_proc_bg.store(bg, std::memory_order_relaxed);
+  {
+    Hold h(g_sched_lock);
+    sched_check_fork_locked();
+    g_proc_bg.store(bg, std::memory_order_relaxed);
+  }
   const Info& t = info();
   if (!t.heterogeneous) return;
   DIR* d = opendir("/proc/self/task");

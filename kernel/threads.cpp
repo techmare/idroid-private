@@ -49,7 +49,13 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
-  if (s.has_base_mask) cpu_topo::set_thread_baseline(s.base_mask);
+  if (s.has_base_mask) {
+    cpu_topo::set_thread_baseline(s.base_mask);
+    // Regular pthreads inherit the creator's Linux affinity mask; apply the default
+    // startup QoS (honoring any active process-bg override) against the saved baseline
+    // so a pthread spawned from an E-core worker is not pinned to E-cores.
+    if (!s.worker) cpu_topo::apply_tier(1);
+  }
   ThreadHost* th = thread_prepare();
   th->thread_port = s.port;
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
