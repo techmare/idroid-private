@@ -89,6 +89,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
+    private BootStats stats;
+    private long linkBaseline;
+
+    void observe(PanelLink source, BootStats boot, boolean fresh) {
+        synchronized (lock) {
+            if (link != source) return;
+            stats = boot;
+            linkBaseline = linkFrames;
+            if (boot != null && !fresh) boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        }
+    }
+
+    void sampleFrames() {
+        synchronized (lock) {
+            if (stats != null && stats == Kernel.stats && !stats.ended())
+                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline);
+        }
+    }
+
     private boolean connected;
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
@@ -635,6 +654,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (link != source) return;
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
+            if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
             if (wasUp) downSince = now;
@@ -651,6 +671,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
+            if (isReady && stats != null) stats.home(android.os.SystemClock.elapsedRealtime());
             if (isReady && !ready) {
                 readyAt = now;
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
