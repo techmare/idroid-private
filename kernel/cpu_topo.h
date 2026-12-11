@@ -36,6 +36,7 @@ struct Info {
 struct ThreadSched {
   int tid = 0;
   cpu_set_t base{};
+  int base_nice = 0;
   int8_t req_tier = 1;  // THREAD_QOS_DEFAULT
 };
 
@@ -210,7 +211,14 @@ inline void sched_check_fork_locked() {
   }
 }
 
-inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base = nullptr) {
+inline int current_nice_of(int tid) {
+  errno = 0;
+  int nv = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+  return errno == 0 ? nv : 0;
+}
+
+inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base = nullptr,
+                                       const int* explicit_nice = nullptr) {
   sched_check_fork_locked();
   for (int i = 0; i < g_nthreads; ++i)
     if (g_threads[i].tid == tid) return &g_threads[i];
@@ -220,10 +228,12 @@ inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base =
   } else if (sched_getaffinity(tid, sizeof base, &base) != 0) {
     return nullptr;
   }
+  const int bnice = explicit_nice ? *explicit_nice : current_nice_of(tid);
   if (g_nthreads < kMaxTrackedThreads) {
     ThreadSched& s = g_threads[g_nthreads++];
     s.tid = tid;
     s.base = base;
+    s.base_nice = bnice;
     s.req_tier = 1;
     return &s;
   }
@@ -234,6 +244,7 @@ inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base =
     if (access(path, F_OK) != 0) {
       g_threads[i].tid = tid;
       g_threads[i].base = base;
+      g_threads[i].base_nice = bnice;
       g_threads[i].req_tier = 1;
       return &g_threads[i];
     }
@@ -241,32 +252,38 @@ inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base =
   return nullptr;
 }
 
-// Returns the calling thread's pre-QoS baseline affinity mask so newly spawned workers
-// inherit the creator's original cpuset rather than a temporarily narrowed QoS mask.
-inline bool capture_baseline(cpu_set_t* out) {
+// Returns the calling thread's pre-QoS baseline affinity mask and nice value so newly
+// spawned threads inherit the creator's original scheduling baseline rather than a
+// temporarily narrowed QoS state.
+inline bool capture_baseline(cpu_set_t* out, int* out_nice = nullptr) {
   const Info& t = info();
   if (!t.heterogeneous) return false;
   Hold h(g_sched_lock);
   ThreadSched* s = find_or_add_locked(static_cast<int>(gettid()));
   if (!s) return false;
   *out = s->base;
+  if (out_nice) *out_nice = s->base_nice;
   return true;
 }
 
-// Records a newly started thread's pre-QoS baseline mask before its first QoS update.
-inline void set_thread_baseline(const cpu_set_t& base) {
+// Records a newly started thread's pre-QoS baseline mask and nice value before its
+// first QoS update.
+inline void set_thread_baseline(const cpu_set_t& base, int base_nice = 0) {
   const Info& t = info();
   if (!t.heterogeneous) return;
   Hold h(g_sched_lock);
   int tid = static_cast<int>(gettid());
-  ThreadSched* s = find_or_add_locked(tid, &base);
-  if (s) s->base = base;
+  ThreadSched* s = find_or_add_locked(tid, &base, &base_nice);
+  if (s) {
+    s->base = base;
+    s->base_nice = base_nice;
+  }
 }
 
-inline void apply_effective_to(int tid, int8_t eff_tier, const cpu_set_t& base) {
+inline void apply_effective_to(int tid, int8_t eff_tier, const cpu_set_t& base, int base_nice = 0) {
   const Info& t = info();
   if (t.can_restore_nice) {
-    int nv = nice_for_tier(eff_tier);
+    int nv = eff_tier == 1 ? base_nice : nice_for_tier(eff_tier);
     if (nv < t.min_nice) nv = t.min_nice;
     setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nv);
   }
@@ -283,30 +300,32 @@ inline void apply_effective_to(int tid, int8_t eff_tier, const cpu_set_t& base) 
 
 // Records the calling thread's requested tier and applies the effective tier (clamped
 // to background while process-wide PRIO_DARWIN_BG is active) against that thread's own
-// pre-QoS baseline affinity mask. On a homogeneous host nothing changes.
+// pre-QoS baseline affinity mask and nice value. On a homogeneous host nothing changes.
 inline void apply_tier(int8_t tier) {
   const Info& t = info();
   if (!t.heterogeneous) return;
   const int tid = static_cast<int>(gettid());
   cpu_set_t base{};
+  int base_nice = 0;
   bool ok = false;
   {
     Hold h(g_sched_lock);
     if (ThreadSched* s = find_or_add_locked(tid)) {
       s->req_tier = tier;
       base = s->base;
+      base_nice = s->base_nice;
       ok = true;
     }
   }
   if (!ok) return;
   const int8_t eff_tier = g_proc_bg.load(std::memory_order_relaxed) ? -1 : tier;
-  apply_effective_to(tid, eff_tier, base);
+  apply_effective_to(tid, eff_tier, base, base_nice);
 }
 
 // Re-initializes the scheduling lock and per-thread table in a forked child before any
 // QoS lookup, carrying the forking thread's saved pre-QoS baseline so the child does
-// not inherit a locked futex or a temporarily narrowed QoS mask.
-inline void reset_after_fork(const cpu_set_t* parent_base) {
+// not inherit a locked futex or a temporarily narrowed QoS state.
+inline void reset_after_fork(const cpu_set_t* parent_base, int parent_nice = 0) {
   new (&g_sched_lock) Lock();
   g_sched_pid = getpid();
   g_nthreads = 0;
@@ -316,8 +335,9 @@ inline void reset_after_fork(const cpu_set_t* parent_base) {
   ThreadSched& s = g_threads[g_nthreads++];
   s.tid = tid;
   s.base = *parent_base;
+  s.base_nice = parent_nice;
   s.req_tier = 1;
-  apply_effective_to(tid, 1, *parent_base);
+  apply_effective_to(tid, 1, *parent_base, parent_nice);
 }
 
 // Updates process-wide backgrounding (PRIO_DARWIN_PROCESS, bsd/sys/resource.h):
@@ -336,34 +356,38 @@ inline void set_process_background(bool bg) {
   if (!d) {
     const int tid = static_cast<int>(gettid());
     cpu_set_t base{};
+    int base_nice = 0;
     int8_t req = 1;
     {
       Hold h(g_sched_lock);
       if (ThreadSched* s = find_or_add_locked(tid)) {
         base = s->base;
+        base_nice = s->base_nice;
         req = s->req_tier;
       } else {
         return;
       }
     }
-    apply_effective_to(tid, bg ? -1 : req, base);
+    apply_effective_to(tid, bg ? -1 : req, base, base_nice);
     return;
   }
   while (dirent* e = readdir(d)) {
     if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
     int tid = static_cast<int>(strtol(e->d_name, nullptr, 10));
     cpu_set_t base{};
+    int base_nice = 0;
     int8_t req = 1;
     bool ok = false;
     {
       Hold h(g_sched_lock);
       if (ThreadSched* s = find_or_add_locked(tid)) {
         base = s->base;
+        base_nice = s->base_nice;
         req = s->req_tier;
         ok = true;
       }
     }
-    if (ok) apply_effective_to(tid, bg ? -1 : req, base);
+    if (ok) apply_effective_to(tid, bg ? -1 : req, base, base_nice);
   }
   closedir(d);
 }

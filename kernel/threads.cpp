@@ -42,6 +42,7 @@ struct Start {
   Worker* worker = nullptr;
   bool has_base_mask = false;
   cpu_set_t base_mask{};
+  int base_nice = 0;
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -50,7 +51,7 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   if (s.has_base_mask) {
-    cpu_topo::set_thread_baseline(s.base_mask);
+    cpu_topo::set_thread_baseline(s.base_mask, s.base_nice);
     // Regular pthreads inherit the creator's Linux affinity mask; apply the default
     // startup QoS (honoring any active process-bg override) against the saved baseline
     // so a pthread spawned from an E-core worker is not pinned to E-cores.
@@ -255,7 +256,7 @@ void start_worker(const Request& rq) {
   auto* s = new Start{{}, w->port};
   s->kevent_flags = rq.upcall_flags;
   s->worker = w;
-  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask);
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask, &s->base_nice);
   w->constrained = constrained;
   w->req = rq;
   pthread_attr_t attr;
@@ -415,7 +416,7 @@ void kevent_request(bool manager) {
 
 void spawn(const GuestRegs& r, uint32_t port) {
   auto* s = new Start{r, port};
-  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask);
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask, &s->base_nice);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
