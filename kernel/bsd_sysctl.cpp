@@ -151,7 +151,7 @@ const Entry kEntries[] = {
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
-    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
+    {"hw.perflevel1.name", {0}, [] { return str(cpu_topo::info().heterogeneous ? "Efficiency" : ""); }},
     {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},

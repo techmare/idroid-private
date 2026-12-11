@@ -1590,12 +1590,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t cmd = static_cast<uint32_t>(a[0]);
       uint32_t qos = 0;
       if (cmd == 0x100) {  // BSDTHREAD_CTL_SET_SELF(priority, voucher, flags)
+        // A priority encoding no QoS (qos 0) asks for no scheduling change - that is
+        // also the case when flags request only other properties.
         qos = cpu_topo::qos_from_pthread_priority(a[1]);
-      } else if (cmd == 0x10 && a[2] && vm::range_in_guest(a[2], 8)) {  // BSDTHREAD_CTL_SET_QOS
-        uint64_t pp = 0;
-        memcpy(&pp, gp<uint8_t>(a[2]), 8);
-        qos = cpu_topo::qos_from_pthread_priority(pp);
       }
+      // The obsolete BSDTHREAD_CTL_SET_QOS (0x10) is not honored: no current guest
+      // issues it, and dereferencing its pointer could fault the guest process.
       if (qos) cpu_topo::apply_qos(qos);
       return Sys::ok();
     }

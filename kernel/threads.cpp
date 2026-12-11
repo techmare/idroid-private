@@ -282,6 +282,9 @@ void park_until_request(Worker* w) {
       --g_npending;
       if (c) ++g_constrained;
       w->constrained = c;
+      // The guest may have changed this thread's own scheduling while running the last
+      // request; the next item's QoS must be applied afresh, not skipped as unchanged.
+      w->last_tier = -128;
       return;
     }
     w->wake.store(0);
@@ -289,6 +292,7 @@ void park_until_request(Worker* w) {
     g_idle = w;
   }
   while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  w->last_tier = -128;
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {

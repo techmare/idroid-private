@@ -1302,8 +1302,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int prio = static_cast<int>(static_cast<int32_t>(a[2]));
       if (who == 0) {
         if (which == 3 || which == 4) {  // PRIO_DARWIN_THREAD / PRIO_DARWIN_PROCESS
-          if (prio == 0x1000) cpu_topo::apply_qos(1);       // PRIO_DARWIN_BG -> efficiency cores + nice 15
-          else if (prio == 0) cpu_topo::apply_qos(4);       // restore default
+          // The process form backgrounds every thread of the process, the thread form
+          // only the caller's.
+          auto apply = which == 4 ? cpu_topo::apply_qos_all : [](uint32_t q) { cpu_topo::apply_qos(q); };
+          if (prio == 0x1000) apply(1);       // PRIO_DARWIN_BG -> efficiency cores + nice 15
+          else if (prio == 0) apply(4);       // restore default
         } else if (which == 0) {  // PRIO_PROCESS
           if (prio < -8) prio = -8;
           if (prio > 19) prio = 19;
