@@ -38,6 +38,7 @@ add_executable(ikernel
   kernel/gpu.cpp
   kernel/shm.cpp
   kernel/proc.cpp
+  kernel/spawn_file_actions.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp

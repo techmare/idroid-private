@@ -30,6 +30,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "spawn_file_actions.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -571,46 +572,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
   }
-  // File actions.
-  bool keep[1025] = {};
-  if (fa) {
-    int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
-    for (int i = 0; i < count && i < 256; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
-      int type, fd;
-      memcpy(&type, act, 4);
-      memcpy(&fd, act + 4, 4);
-      if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
-      else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-      switch (type) {
-        case 0: {  // OPEN
-          int oflag;
-          uint16_t mode;
-          memcpy(&oflag, act + 8, 4);
-          memcpy(&mode, act + 12, 2);
-          char hp[path::kMax];
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
-            if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
-              close(nfd);
-            }
-          }
-          break;
-        }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
-        default: ILOG(kMissing, "posix_spawn file action %d", type); break;
-      }
-    }
-  }
-  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
-  }
+  // File actions: applied in order, then, for CLOEXEC_DEFAULT, the descriptors they did
+  // not name are closed (POSIX_SPAWN_CLOEXEC_DEFAULT, 0x4000).
+  spawn::apply_file_actions(reinterpret_cast<const void*>(fa), (flags & 0x4000) != 0, kLogFd);
   if (flags & 0x400) setsid();  // SETSID
   if (setexec) note_exec();
   exec_image(gpath, argv, envp);
