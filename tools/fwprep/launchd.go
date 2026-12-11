@@ -572,6 +572,11 @@ func ownJobs(root string, lds map[string]any) bool {
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
 			"UserName":         "mobile",
 			"MachServices":     map[string]any{service: true},
+			// Up from boot: DNS-SD's local socket (/var/run/mDNSResponder, #210) is bound by
+			// the daemon itself, and a client that connects there first (getaddrinfo) would
+			// otherwise find nothing until something asked for the Mach service.
+			"RunAtLoad": true,
+			"KeepAlive": true,
 		}
 		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
 		delete(services, service)
