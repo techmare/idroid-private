@@ -140,6 +140,9 @@
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_feedback">反馈问题</string>
     <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
+    <string name="settings_timing">记录性能</string>
+    <string name="settings_timing_detail">采集 60 秒的帧时序。请返回 iOS，之后选择分享日志。</string>
+    <string name="settings_timing_started">开始记录，请返回 iOS。</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
     <string name="logs_collecting">正在收集日志…</string>

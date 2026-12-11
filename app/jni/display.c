@@ -20,9 +20,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "frame_timing.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -63,6 +65,18 @@ static int g_size_changed;                     // the frames' size is not the on
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
+// Timing capture is optional and all counters are guarded by g_lock.
+static int64_t g_timing_until, g_timing_previous;
+static uint32_t g_timing_id;
+static int g_timing_active;
+static struct TimingHistogram g_timing_intervals, g_timing_complete;
+
+static int64_t monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 static float g_rate_set;  // what the layer was last told
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
@@ -114,10 +128,13 @@ struct Shown {
   uint32_t replaced_seq;
   int replaced;
   struct Layer* layer;  // held
+  int64_t timing_submitted;
+  uint32_t timing_id;
 };
 
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
+  int64_t completed = shown->timing_submitted ? monotonic_ns() : 0;
   int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
   if (fence >= 0) {
     struct pollfd p = {fence, POLLIN, 0};
@@ -125,6 +142,9 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     close(fence);
   }
   pthread_mutex_lock(&g_lock);
+  if (completed && shown->timing_id == g_timing_id &&
+      shown->generation == g_generation && completed < g_timing_until)
+    timing_record(&g_timing_complete, completed - shown->timing_submitted);
   if (shown->replaced && shown->generation == g_generation && g_client >= 0)
     send_released(g_client, shown->replaced_seq);
   layer_drop(shown->layer);
@@ -160,6 +180,19 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     shown->replaced = g_on_screen;
     shown->replaced_seq = g_on_screen_seq;
     shown->layer = g_layer;
+    if (g_timing_active) {
+      int64_t at = monotonic_ns();
+      if (at >= g_timing_until) {
+        g_timing_active = 0;
+      } else if (at && g_shown && g_alpha > 0 && g_width > 0 && g_height > 0) {
+        if (g_timing_previous) timing_record(&g_timing_intervals, at - g_timing_previous);
+        g_timing_previous = at;
+        shown->timing_submitted = at;
+        shown->timing_id = g_timing_id;
+      } else {
+        g_timing_previous = 0;
+      }
+    }
     ++g_layer->holds;
     ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     g_on_screen = 1;
@@ -198,6 +231,7 @@ static void tell_frame_size(void) {
 static void serve(int fd) {
   pthread_mutex_lock(&g_lock);
   g_client = fd;
+  g_timing_previous = 0;
   ++g_generation;
   g_on_screen = 0;
   send_showing();
@@ -323,6 +357,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   if (g_layer) layer_drop(g_layer);
   if (g_window) ANativeWindow_release(g_window);
   g_layer = NULL;
+  g_timing_previous = 0;
   g_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
   ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
   if (control) {
@@ -423,4 +458,33 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
   jlong size = (jlong)g_frame_width << 32 | (jlong)g_frame_height;
   pthread_mutex_unlock(&g_lock);
   return size;
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_beginTiming(JNIEnv* env, jclass cls, jint seconds) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  int64_t start = monotonic_ns();
+  g_timing_until = start && seconds > 0 ? start + (int64_t)seconds * 1000000000 : 0;
+  g_timing_active = g_timing_until != 0;
+  g_timing_previous = 0;
+  ++g_timing_id;
+  memset(&g_timing_intervals, 0, sizeof g_timing_intervals);
+  memset(&g_timing_complete, 0, sizeof g_timing_complete);
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_idroid_panel_DisplayLink_readTiming(JNIEnv* env, jclass cls) {
+  (void)cls;
+  struct TimingHistogram intervals, complete;
+  pthread_mutex_lock(&g_lock);
+  intervals = g_timing_intervals;
+  complete = g_timing_complete;
+  pthread_mutex_unlock(&g_lock);
+
+  char out[512];
+  timing_summary(out, sizeof out, "GPU display submission interval", &intervals);
+  size_t used = strlen(out);
+  timing_summary(out + used, sizeof out - used, "GPU transaction submission to completion callback", &complete);
+  return (*env)->NewStringUTF(env, out);
 }

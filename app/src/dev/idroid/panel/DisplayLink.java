@@ -72,6 +72,18 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    static void startTiming(int seconds) {
+        if (LOADED) beginTiming(seconds);
+    }
+
+    static String timingReport() {
+        return LOADED ? readTiming() : "GPU display timing unavailable\n";
+    }
+
+    private static native void beginTiming(int seconds);
+
+    private static native String readTiming();
+
     private static native void setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);

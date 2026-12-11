@@ -577,6 +577,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
+        long started = FrameTiming.ticket();
         boolean resized = false;
         synchronized (lock) {
             if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
@@ -588,6 +589,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (resized) layoutScreen(getWidth(), getHeight());
         draw();
+        FrameTiming.onCpuFrame(started);
     }
 
     @Override
@@ -903,6 +905,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 break;
             }
             case MotionEvent.ACTION_MOVE:
+                long observed = FrameTiming.ticket();
+                if (observed != 0) FrameTiming.onTouch(observed, timeOf(e));
                 // Every sample the system batched, so fast swipes keep their shape, each with
                 // its own time and in the order of those: they all arrive in one moment.
                 for (int h = 0; h <= e.getHistorySize(); ++h) {

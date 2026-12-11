@@ -179,6 +179,21 @@ reading step as `K` overlapping passes of 8×8-pixel tiles in a single draw, and
 sets the number of reading draws per cell. Every combination passes with 0 wrong pixels on
 the Adreno 840 with the in-place attachment-read fixes below.
 
+## Timing the Android display without root
+
+Long-press the launcher icon, open **Settings**, and tap **Record performance**.
+Return to iOS and repeat one interaction (for example, scroll Settings for 30 seconds).
+After the 60-second window, **Share logs** includes `frame-timing.txt`. Starting a new
+recording replaces the previous one. Record a baseline on the same device, renderer,
+and display refresh rate after the system has finished its startup activity.
+
+The report gives the number of samples and one-millisecond percentile buckets for Android
+touch-event age, CPU frame handling, GPU submission intervals, and GPU transaction
+completion callbacks. Stage timings are independent. Neither a canvas submission nor a
+transaction completion callback is a measurement of when a pixel reached the screen.
+GPU submission intervals include static periods between draws, so compare captures with
+the same movement and avoid interpreting the interval as FPS while the screen is idle.
+
 ## Measuring frame rates
 
 ```sh

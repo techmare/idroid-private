@@ -154,6 +154,11 @@ public final class SettingsActivity extends Activity {
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
+        row(g, getString(R.string.settings_timing), getString(R.string.settings_timing_detail), v -> {
+            FrameTiming.start();
+            android.widget.Toast.makeText(this, R.string.settings_timing_started,
+                    android.widget.Toast.LENGTH_LONG).show();
+        });
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(null);
