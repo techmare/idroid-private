@@ -66,7 +66,7 @@ IDROID_TARGET=local scripts/test-guest.sh
 - `run.sh`, `test-guest.sh`, `test-host.sh` and `prepare-data.sh` support it. Booting the full
   system, the app and the GPU scripts still take a device.
 - The NDK has no arm64 Linux host build and the guest tests need the iOS SDK, so
-  `build/android/ikernel`, `build/guest/` and `build/host/locktest` are usually built on
+  `build/android/ikernel`, `build/guest/` and `build/host/` are usually built on
   another machine and copied over; the scripts run them as they are. `fwprep` is built on
   the machine itself (Go and a C compiler).
 - `run.sh` first ends the processes still running `work/local/ikernel` from an earlier run;

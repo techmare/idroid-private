@@ -3,6 +3,7 @@
 #include "kevent.h"
 
 #include <fcntl.h>
+#include <linux/sockios.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -26,6 +27,10 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+
+#ifndef F_GETPIPE_SZ
+#define F_GETPIPE_SZ 1032  // Linux: fcntl(2)'s pipe capacity, not in every libc's headers
+#endif
 
 namespace idroid::kevent {
 namespace {
@@ -770,6 +775,24 @@ int apply(int kq, const Kev& c) {
   return 0;
 }
 
+// The space left to write on fd, what XNU reports as EVFILT_WRITE's data (kqueue(2): "data
+// will contain the amount of space remaining in the write buffer"): a socket's send
+// buffer less what is queued in it, a pipe's capacity less what is in it.
+int64_t write_space(int fd) {
+  int queued = 0;
+  if (ioctl(fd, SIOCOUTQ, &queued) == 0) {  // sockets
+    int sndbuf = 0;
+    socklen_t len = sizeof sndbuf;
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) != 0) return 0;
+    return sndbuf > queued ? sndbuf - queued : 0;
+  }
+  if (ioctl(fd, FIONREAD, &queued) == 0) {  // pipes and fifos
+    int cap = fcntl(fd, F_GETPIPE_SZ);
+    return cap > queued ? cap - queued : 0;
+  }
+  return 0;
+}
+
 // Produces the event for an active knote; false if it is no longer active.
 // The debounce check of workloop changes: *addr & mask must still be value.
 bool wl_stale(const Kev& c) {
@@ -804,7 +827,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
+      if (k.kev.filter == EVFILT_WRITE) {
+        avail = static_cast<int>(write_space(fd));
+      } else if (ioctl(fd, FIONREAD, &avail) != 0) {
         // A listening socket: the data is its queue's length in XNU, which Linux does not
         // tell. One at least, or it would not be readable.
         int listening = 0;

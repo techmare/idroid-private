@@ -20,6 +20,6 @@ for t in $TESTS; do
   fi
 done
 if [ -z "$*" ]; then
-  if scripts/test-host.sh 2>&1 | grep -q '^done$'; then echo "ok      locktest (host)"; else echo "FAILED  locktest (host)"; failed=1; fi
+  if scripts/test-host.sh 2>&1 | grep -q '^done$'; then echo "ok      host tests"; else echo "FAILED  host tests"; failed=1; fi
 fi
 exit $failed

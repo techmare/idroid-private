@@ -94,6 +94,7 @@ jobs:
             build/android/ikernel-base
             build/host/locktest
             build/host/pathtest
+            build/host/keventtest
           if-no-files-found: error
 
   fwprep:
@@ -129,11 +130,11 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/keventtest || true
       - name: Host tests
         run: |
-          scripts/test-host.sh 2>&1 | tee locktest.log
-          grep -q '^done$' locktest.log
+          scripts/test-host.sh 2>&1 | tee hosttest.log
+          grep -q '^done$' hosttest.log
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
@@ -196,7 +197,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/host/pathtest build/guest/*
+          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/host/pathtest build/host/keventtest build/guest/*
           scripts/build-fwprep.sh host
       - name: IPSW
         run: |
