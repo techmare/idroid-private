@@ -371,6 +371,17 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
            (unsigned long long)a[1], a[4] ? reinterpret_cast<const char*>(a[4]) : "");
       *out = Sys::ok();
       return true;
+    case B_reboot: {
+      // reboot(2), which launchd calls from its shutdown path: there is no device to reboot here,
+      // and EBUSY is the one answer launchd treats as "a shutdown is already in flight" and goes on
+      // with, where anything else - ENOSYS being what an unimplemented trap answers - sends it to
+      // abort_with_payload (launchd+276888, code 0x4e) and ends the boot. A real reboot of the
+      // guest's system would be better and is a separate piece of work; this keeps a shutdown from
+      // killing launchd while it is being built.
+      logf("ikernel: reboot(%#llx) -> EBUSY", (unsigned long long)a[0]);
+      *out = Sys::fail(d::EBUSY_);
+      return true;
+    }
     case B_gethostuuid: {
       // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
       static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
