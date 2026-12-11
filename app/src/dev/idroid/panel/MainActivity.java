@@ -35,6 +35,7 @@ public final class MainActivity extends Activity {
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private HomeReady homeReady;
+    private Runnable halt;  // Kernel.onHalt while this activity is the one
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
@@ -64,6 +65,9 @@ public final class MainActivity extends Activity {
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        // Power Off in iOS: the system is off, and so is this window (the next start boots it).
+        halt = () -> runOnUiThread(this::finishAndRemoveTask);
+        Kernel.onHalt = halt;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -446,5 +450,11 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (Kernel.onHalt == halt) Kernel.onHalt = null;
+        super.onDestroy();
     }
 }

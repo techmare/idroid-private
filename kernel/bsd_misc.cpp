@@ -17,6 +17,7 @@
 #include "identity.h"
 #include "ipc.h"
 #include "log.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "trap.h"
@@ -219,6 +220,32 @@ Sys persona_call(const uint64_t* a) {
 
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
+    case B_reboot: {
+      // reboot(howto, message): launchd ends a shut down or a restart with it, once its jobs
+      // have ended (tiann/iDroid#264: Power Off stayed on the spinner, the call answered
+      // ENOSYS). Here the system ends: launchd's process exits, and a file beside the root
+      // tells the app whether to boot again (RB_HALT, 0x8, clear) or not. The app ends what
+      // is left of the system's processes. Only launchd may; others get EPERM, as a process
+      // without the privilege would on XNU.
+      const uint32_t howto = static_cast<uint32_t>(a[0]);
+      const bool halt = howto & 0x8;
+      const int32_t pid = proc::self_pid();
+      logf("ikernel: reboot(%#x) from pid %d: %s", howto, pid, pid != 1 ? "refused" : halt ? "shut down" : "restart");
+      if (pid != 1) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      char marker[path::kMax + 32];
+      snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
+      if (FILE* f = fopen(marker, "w")) {
+        fputs(halt ? "halt\n" : "restart\n", f);
+        fclose(f);
+      } else {
+        logf("ikernel: %s: %s", marker, strerror(errno));
+      }
+      proc::on_exit(0);
+      _exit(0);
+    }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
