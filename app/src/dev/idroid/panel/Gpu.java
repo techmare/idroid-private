@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 
@@ -253,11 +254,29 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
+        // iOS draws as often as this screen refreshes, up to the rate the system allows.
+        // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
+        // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
+        float allowed = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        if (d != null) {
+            // Battery saver caps the panel at 60 Hz while it is on. Read it at boot so
+            // the guest does not pace above what the display can show; a later boot
+            // without saver (or with a higher peak) takes the higher rate again.
+            float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+            if (Settings.Global.getInt(c.getContentResolver(), "low_power", 0) != 0)
+                peak = Math.min(peak == 0 ? 60 : peak, 60);
+            float active = d.getMode().getRefreshRate();
+            // No known cap (no setting): keep the fastest mode at this resolution, as
+            // before. With a cap but no mode fitting under it, clamp to the cap.
+            for (Display.Mode m : d.getSupportedModes())
+                if (m.getPhysicalWidth() == d.getMode().getPhysicalWidth()
+                        && m.getPhysicalHeight() == d.getMode().getPhysicalHeight()
+                        && (peak == 0 || m.getRefreshRate() <= peak + 1))
+                    allowed = Math.max(allowed, m.getRefreshRate());
+            if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
+        }
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
