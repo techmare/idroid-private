@@ -170,4 +170,12 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <string name="exit_title">最近一次客体异常</string>
+    <string name="exit_detail">预览本地摘要，不含日志和截图</string>
+    <string name="exit_empty">暂无异常记录。</string>
+    <string name="exit_share">分享摘要</string>
+    <string name="exit_clear">删除</string>
+    <string name="exit_launch">内核启动失败</string>
+    <string name="exit_status">客体运行 %1$d 秒后退出（状态码 %2$d）\n最后的日志类别（可能无关）— %3$s</string>
+    <string-array name="exit_categories"><item>未知</item><item>客体断点</item><item>内核错误</item><item>异常中止</item><item>进程退出</item></string-array>
 </resources>
