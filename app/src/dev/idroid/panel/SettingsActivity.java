@@ -134,6 +134,15 @@ public final class SettingsActivity extends Activity {
 
     // ---- the pages ----
 
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == MicLink.REQUEST) {
+            MicLink.toggle(this, results.length > 0 && results[0] == 0);
+            go(Page.MAIN);
+        }
+    }
+
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
@@ -153,6 +162,14 @@ public final class SettingsActivity extends Activity {
                     v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
         }
         g = group(null);
+        if (Device.current(this) == Device.PHONE) {
+            row(g, getString(R.string.mic_input),
+                    getString(!MicLink.optedIn(this) ? R.string.mic_disabled :
+                            MicLink.enabled(this) ? R.string.mic_enabled : R.string.mic_revoked), v -> {
+                        MicLink.toggle(this, !MicLink.optedIn(this));
+                        go(Page.MAIN);
+                    });
+        }
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);

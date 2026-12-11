@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">麦克风</string>
+    <string name="mic_disabled">已关闭 · 点击允许 iOS 使用麦克风</string>
+    <string name="mic_enabled">已开启 · 仅在 iDroid 前台使用</string>
+    <string name="mic_off">麦克风已关闭，请在 iDroid 设置中开启</string>
+</resources>

@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">Microphone</string>
+    <string name="mic_disabled">Off · Tap to allow guest audio input</string>
+    <string name="mic_enabled">On · Available while iDroid is in focus</string>
+    <string name="mic_off">Microphone off. Enable it in iDroid settings.</string>
+</resources>

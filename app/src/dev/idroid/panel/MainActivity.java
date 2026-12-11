@@ -24,6 +24,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    final MicLink mic = new MicLink(this);
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -280,6 +281,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        mic.focus(hasWindowFocus());
         applyImmersiveMode();
     }
 
@@ -287,12 +289,14 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        mic.focus(false);
         super.onPause();
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        mic.focus(hasFocus);
         if (hasFocus) {
             applyImmersiveMode();
         } else {
@@ -405,6 +409,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == MicLink.REQUEST) MicLink.toggle(this, results.length > 0 && results[0] == 0);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }

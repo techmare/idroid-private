@@ -173,4 +173,5 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <string name="mic_revoked">On, permission missing. Tap to turn off.</string>
 </resources>

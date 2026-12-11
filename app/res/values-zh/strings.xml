@@ -170,4 +170,5 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <string name="mic_revoked">已开启，缺少录音权限。点按关闭。</string>
 </resources>
