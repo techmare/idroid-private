@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "path.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1928,6 +1929,34 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
     return true;
   }
   return false;
+}
+
+// Is host an open disk image? path::root() is absolute and has no trailing slash; its
+// parent holds disks/.
+bool host_path_is_disk(const char* host, uint32_t* rdev) {
+  if (!host) return false;
+  char dir[path::kMax];
+  snprintf(dir, sizeof dir, "%s", path::root());
+  char* slash = strrchr(dir, '/');
+  if (!slash) return false;
+  snprintf(slash, sizeof dir - (slash - dir), "/disks/");
+  size_t dlen = strlen(dir);
+  if (strncmp(host, dir, dlen) != 0) return false;
+  bool raw;
+  uint32_t dev = 0;
+  disk_node(host + dlen, &raw, &dev);
+  if (rdev) *rdev = dev;
+  return true;
+}
+
+// Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
+bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev) {
+  char proc[64], host[path::kMax];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, host, sizeof host - 1);
+  if (n <= 0) return false;
+  host[n] = 0;
+  return host_path_is_disk(host, rdev) && fstat(fd, st) == 0;
 }
 
 uint64_t user_client_trap(const uint64_t* a) {

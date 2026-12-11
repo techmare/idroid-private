@@ -92,34 +92,6 @@ bool disk_node(const char* host_path, bool* raw, uint32_t* rdev, char* image) {
   return true;
 }
 
-// Is host_path an open disk image? Gives the disk's device number.
-bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
-  if (!host) return false;
-  char dir[path::kMax];
-  // path::root() is absolute and has no trailing slash; its parent holds disks/.
-  snprintf(dir, sizeof dir, "%s", path::root());
-  char* slash = strrchr(dir, '/');
-  if (!slash) return false;
-  snprintf(slash, sizeof dir - (slash - dir), "/disks/");
-  size_t dlen = strlen(dir);
-  if (strncmp(host, dir, dlen) != 0) return false;
-  bool raw;
-  uint32_t dev = 0;
-  iokit::disk_node(host + dlen, &raw, &dev);
-  if (rdev) *rdev = dev;
-  return true;
-}
-
-// Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
-bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr) {
-  char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, host, sizeof host - 1);
-  if (n <= 0) return false;
-  host[n] = 0;
-  return host_path_is_disk(host, rdev) && fstat(fd, st) == 0;
-}
-
 void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   *st = {};
   st->st_mode = (raw ? S_IFCHR : S_IFBLK) | 0640;
@@ -1125,7 +1097,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       // (Whether it was opened by its block or its raw name is not kept: raw.)
       uint32_t rdev;
-      if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
+      if (S_ISREG(st.st_mode) && iokit::host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
         d::stat_from_linux(st, gp<d::stat64_>(a[1]));
         gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
@@ -1242,7 +1214,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return Sys::ok();
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
-                           fd_is_disk(static_cast<int>(a[0]), &img)) {
+                           iokit::fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
         constexpr uint32_t kBlock = 4096;
         switch (static_cast<uint32_t>(a[1])) {

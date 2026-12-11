@@ -4,6 +4,8 @@
 // /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 // properties in binary and XML form, iterators and user-client connections.
 #pragma once
+#include <sys/stat.h>
+
 #include "mig.h"
 
 namespace idroid::iokit {
@@ -18,6 +20,12 @@ bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);
 // devfs: is `name` ("disk0s1", or "rdisk0s1" for the raw device) the node of a disk in
 // the registry (an IOMedia with that BSD name)? Gives its device number.
 bool disk_node(const char* name, bool* raw, uint32_t* rdev);
+
+// A disk's image: is this host path (or an open descriptor) a file under this boot's
+// disks/ directory beside the guest root? Gives the disk's device number, and for a
+// descriptor the image's stat.
+bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr);
+bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr);
 
 // iokit_user_client_trap(connect, index, p1..p6): a[0] is the connection's name.
 uint64_t user_client_trap(const uint64_t* a);
