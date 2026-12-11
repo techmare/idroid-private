@@ -85,6 +85,10 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
+  // A path that ends in a slash names a directory. The host does that check, so the
+  // slash is kept for it: a file there is ENOTDIR, and a link is followed only where
+  // the operation's own lookup would follow it.
+  const bool dir_only = guest[plen - 1] == '/';
   memcpy(pending, guest, plen + 1);
   size_t olen;
   if (guest[0] == '/') {
@@ -128,6 +132,11 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);
+  if (dir_only && (olen == 0 || out[olen - 1] != '/')) {
+    if (olen + 2 > kMax) return darwin::ENAMETOOLONG_;
+    out[olen++] = '/';
+    out[olen] = 0;
+  }
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
     memcpy(host_out, out, olen + 1);

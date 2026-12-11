@@ -93,6 +93,7 @@ jobs:
             build/android/ikernel
             build/android/ikernel-base
             build/host/locktest
+            build/host/pathtest
           if-no-files-found: error
 
   fwprep:
@@ -131,8 +132,9 @@ jobs:
           file build/android/ikernel build/host/locktest || true
       - name: Host tests
         run: |
-          scripts/test-host.sh 2>&1 | tee locktest.log
-          grep -q '^done$' locktest.log
+          set -o pipefail
+          scripts/test-host.sh 2>&1 | tee host.log
+          grep -q '^done$' host.log
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
@@ -195,7 +197,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/guest/*
+          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/host/pathtest build/guest/*
           scripts/build-fwprep.sh host
       - name: IPSW
         run: |
