@@ -28,7 +28,7 @@
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
-#include "commpage.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -1586,7 +1586,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_terminate: return threads::bsdthread_terminate(c, a);
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
-    case B_bsdthread_ctl: return Sys::ok();
+    case B_bsdthread_ctl: {
+      uint32_t cmd = static_cast<uint32_t>(a[0]);
+      uint32_t qos = 0;
+      // BSDTHREAD_CTL_SET_SELF (0x100) and WORKQ_SET_SELF_QOS_FLAG (0x1) per
+      // XNU bsd/pthread/pthread_shims.h and libpthread/src/qos.c.
+      if (cmd == 0x100 && (a[3] & 0x1)) {
+        qos = cpu_topo::qos_from_pthread_priority(a[1]);
+      }
+      // The obsolete BSDTHREAD_CTL_SET_QOS (0x10) is not honored: no current guest
+      // issues it, and dereferencing its pointer could fault the guest process.
+      if (qos) cpu_topo::apply_qos(qos);
+      return Sys::ok();
+    }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.

@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "cpu_topo.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -47,11 +48,15 @@ namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
+  cpu_set_t parent_base{};
+  int parent_nice = 0;
+  const bool have_base = cpu_topo::capture_baseline(&parent_base, &parent_nice);
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  if (child == 0) cpu_topo::reset_after_fork(have_base ? &parent_base : nullptr, parent_nice);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
