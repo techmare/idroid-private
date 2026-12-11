@@ -188,6 +188,18 @@ int wait_status_to_darwin(int st) {
   return st;
 }
 
+// waitid reports a child without reaping it: the wait status it stands for.
+int siginfo_to_wait_status(const siginfo_t& si) {
+  switch (si.si_code) {
+    case CLD_EXITED: return (si.si_status & 0xff) << 8;
+    case CLD_KILLED: return si.si_status & 0x7f;
+    case CLD_DUMPED: return (si.si_status & 0x7f) | 0x80;
+    case CLD_STOPPED: return (si.si_status << 8) | 0x7f;
+    case CLD_CONTINUED: return 0xffff;
+    default: return si.si_status;
+  }
+}
+
 }  // namespace
 
 int darwin_signal_to_linux(int sig) {
@@ -792,14 +804,33 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (!p || p->ppid != self().pid) return trap::Sys::fail(d::ECHILD_);
     hpid = p->host_pid;
   }
+  // Darwin options: WNOHANG and WUNTRACED are Linux ones too, WNOWAIT is no
+  // waitpid option (waitid answers it below).
+  constexpr int kDarwinWNOWAIT = 0x20;
+  const bool nowait = (static_cast<int>(a[2]) & kDarwinWNOWAIT) != 0;
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   int st = 0;
   pid_t r;
-  do {
-    r = waitpid(hpid, &st, options);
-  } while (r < 0 && errno == EINTR);
-  if (r < 0) return trap::Sys::fail(d::err(errno));
-  if (r == 0) return trap::Sys::ok(0);
+  if (nowait) {
+    // The child is reported but stays waitable, as XNU leaves it (bsd/kern/kern_exit.c).
+    siginfo_t si{};
+    int wopts = WEXITED | WNOWAIT | (options & WNOHANG) | ((options & WUNTRACED) ? WSTOPPED : 0);
+    do {
+      r = waitid(hpid > 0 ? P_PID : P_ALL, hpid > 0 ? static_cast<id_t>(hpid) : 0, &si, wopts);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return trap::Sys::fail(d::err(errno));
+    if (si.si_pid == 0) return trap::Sys::ok(0);
+    r = si.si_pid;
+    st = siginfo_to_wait_status(si);
+    // XNU marks a stopped child waited even with WNOWAIT (P_LWAITED): consume the stop.
+    if (WIFSTOPPED(st)) waitpid(r, &st, WUNTRACED | WNOHANG);
+  } else {
+    do {
+      r = waitpid(hpid, &st, options);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return trap::Sys::fail(d::err(errno));
+    if (r == 0) return trap::Sys::ok(0);
+  }
   int32_t out_pid = 0;
   int reap_task = -1;
   {
@@ -807,7 +838,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     Proc* p = by_host_pid(r);
     if (p) {
       out_pid = p->pid;
-      if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      if (!nowait && (WIFEXITED(st) || WIFSIGNALED(st))) {
         p->exited = true;
         p->used = false;
         if (!p->task_gone) reap_task = p->task;  // (its slot may be another process's by now)
