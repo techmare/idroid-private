@@ -134,6 +134,9 @@
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
+    <string name="settings_pip">画中画</string>
+    <string name="settings_pip_on">开：返回安卓桌面时，在小窗中显示 iPhone</string>
+    <string name="settings_pip_off">关：返回安卓桌面时，将 iPhone 放到后台</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
