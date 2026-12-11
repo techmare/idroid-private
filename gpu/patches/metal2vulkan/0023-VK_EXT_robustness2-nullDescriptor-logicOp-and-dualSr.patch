@@ -1,0 +1,1213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Melih=20=C5=9Eahin=20Y=C4=B1ld=C4=B1z?=
+ <51778131+lechixy@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:22:45 +0300
+Subject: [PATCH] VK_EXT_robustness2, nullDescriptor, logicOp and dualSrcBlend
+ leave the floor: Mali-G925
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ARM's Mali-G720 and Immortalis-G925 drivers report none of the three, and the floor refused
+them, so those phones drew on the CPU. Each is now enabled where the device reports it, in a
+list of its own (NULL_DESCRIPTORS, LOGIC_OPS, DUAL_SOURCE_BLENDS), as ALPHA_TO_ONE is:
+
+- logicOp: the translator already takes Copy and NoOp without it and refuses a pipeline of any
+  other operation (pipeline::private_state).
+- dualSrcBlend: the translator already refuses a pipeline whose blend reads the second source,
+  and lowers the extended-range blends that would take it in the fragment function.
+- nullDescriptor: a device without it holds stand-ins where every other holds a null
+  descriptor (stand.rs): a zeroed 1x1 RGBA8 image in the general layout, a zeroed 64 KiB
+  buffer and an RGBA32Float texel view of it, made and cleared on queue 0 with the device and
+  destroyed with it. Every descriptor write of sets 0, 1 and 2 goes through stand::update,
+  which leaves the writes as they are, with no lock, on a device with null descriptors.
+- VK_EXT_robustness2 itself: an Immortalis-G925 (driver v1.r49p1, Galaxy Tab S11 Ultra) does
+  not list it, nor VK_KHR_robustness2. It is one of OPTIONAL_EXTENSIONS, and device creation
+  chains its feature structure only where it is enabled; without it the device has neither
+  nullDescriptor (the stand-ins) nor robustImageAccess2 (the in-shader check, as on a G715).
+
+runtime-floor.json still states the three, so the translator's golden tables do not move; the
+floor-profile test takes the three lists beside REQUIRED. The README's floor table loses the
+three, which gain sections of their own.
+
+Tested: cargo test -p metal2vulkan-runtime --lib on the host, 265 passed; the floor's new
+tests take a device without the three, and one without the extension. On the Tab S11 Ultra the
+floor named VK_EXT_robustness2 alone as missing before the extension left it. one_path fails as before this change (an earlier
+patch's driver_id check). No draw run yet on a Mali-G720 or Immortalis-G925.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Melih Şahin Yıldız <51778131+lechixy@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  41 +-
+ crates/metal2vulkan-runtime/src/arrays.rs     |  16 +-
+ crates/metal2vulkan-runtime/src/bound.rs      |   2 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  25 +-
+ crates/metal2vulkan-runtime/src/floor.rs      |  60 +-
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/stand.rs      | 540 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 127 +++-
+ 8 files changed, 743 insertions(+), 69 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/stand.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6717e6313b7dc7ce237a38081e0a6cfa1a68c059..53598147a86cccf28734cbe41b22a5cae7e15263 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7137,7 +7137,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ |---|---|---|
+ | `VK_KHR_surface` | instance | presenting |
+ | `VK_KHR_swapchain` | device | presenting |
+-| `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
++| `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device; a device that does not list it holds stand-ins for null descriptors (Null descriptors) |
+ | `VK_EXT_calibrated_timestamps` | device, where it calibrates both clocks | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`). A device without it, or that calibrates only one of the two (Turnip on a KGSL kernel without `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`), is above the floor all the same: its command buffers run untimed |
+ | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+@@ -7191,7 +7191,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `shaderUniformTexelBufferArrayNonUniformIndexing` | `VkPhysicalDeviceVulkan12Features` | a texture buffer's `gpuResourceID` that differs between threads |
+ | `shaderStorageTexelBufferArrayNonUniformIndexing` | `VkPhysicalDeviceVulkan12Features` | a texture buffer's `gpuResourceID` that differs between threads |
+ | `shaderStorageImageWriteWithoutFormat` | `VkPhysicalDeviceFeatures` | writes to array elements of any pixel format |
+-| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every texture element no texture owns: a nil, freed or unowned index reads zeros, sizes 0 and drops writes, as Metal's nil texture does. The robust buffer access beside it stays off |
+ | `samplerAnisotropy` | `VkPhysicalDeviceFeatures` | a sampler state's `maxAnisotropy`, which the device's own filter takes |
+ | `shaderStorageImageExtendedFormats` | `VkPhysicalDeviceFeatures` | a read-write texture of a format Vulkan lists among the storage image extended formats (`RG16Float`, `RG11B10Float`, `R8Unorm` and the rest), declared with its format where a shader reads it; Vulkan 1.4 and Roadmap 2022 require it |
+ | `samplerMirrorClampToEdge` | `VkPhysicalDeviceVulkan12Features` | a sampler state's `MTLSamplerAddressModeMirrorClampToEdge`; Vulkan 1.4 and Roadmap 2022 require it |
+@@ -7209,7 +7208,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | an image write or atomic out of range dropped and a read out of range zero, with no guard in the shader |
+ | `independentBlend` | `VkPhysicalDeviceFeatures` | each color attachment of a render pipeline blended by its own state, as Metal's are |
+ | `fragmentStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a fragment function's writes and atomics on device memory |
+-| `logicOp` | `VkPhysicalDeviceFeatures` | a render pipeline's logic operation (private render state), the device's own; without it the state is refused (Known gaps of render encoders) |
+ | `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`), where Vulkan's default rule is the device's own: the rectangle of the line's width on a device whose `strictLines` is set (lavapipe, NVIDIA's driver); Vulkan 1.4 requires it |
+ | `fullDrawIndexUint32` | `VkPhysicalDeviceFeatures` | an indexed draw's 32-bit indices past `2^24 - 1`; Vulkan 1.4 and Roadmap 2022 require it |
+ | `imageCubeArray` | `VkPhysicalDeviceFeatures` | a cube array texture and a view as one, a cube array image view; Vulkan 1.4 and Roadmap 2022 require it |
+@@ -7220,7 +7218,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `shaderOutputViewportIndex` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[viewport_array_index]]`, stored to `ViewportIndex`; every venue's driver reports it |
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+-| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
+ | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+ | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+@@ -7357,6 +7354,42 @@ creation enables it; elsewhere the translator refuses the function at creation
+ |---|---|---|
+ | `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory |
+ 
++### Null descriptors
++
++A texture or texel-buffer element no object owns, and a buffer binding nothing is bound to, is a
++null descriptor where the device reports the feature below: it reads zeros, answers 0 to its size
++queries and drops its writes, as Metal's nil texture does, with no code in the shader. Elsewhere
++(ARM's Mali-G720 and Immortalis-G925 drivers) it holds one of the device's stand-ins, made and
++cleared with the device: a 1x1 two-dimensional `RGBA8Unorm` image in the general layout, a zeroed
++buffer of 64 KiB and an `RGBA32Float` view of it. A stand-in texture answers 1 to its width and
++height, a read inside it answers what a write left there, and a function that reads it as
++another dimension reads a two-dimensional view; the Metal Shading Language leaves a null
++texture's answers undefined.
++
++| Null-descriptor feature | Structure | Used for |
++|---|---|---|
++| `nullDescriptor` | `VkPhysicalDeviceRobustness2FeaturesEXT` | every element no object owns as a null descriptor, with no stand-in. The robust buffer access beside it stays off |
++
++### Logic operations
++
++A render pipeline's logic operation (private render state) is the device's own where it reports
++the feature below. Elsewhere the translator takes `Copy` and `NoOp`, which need no operation, and
++refuses a pipeline of any other operation (Known gaps of render encoders).
++
++| Logic-operation feature | Structure | Used for |
++|---|---|---|
++| `logicOp` | `VkPhysicalDeviceFeatures` | a render pipeline's logic operation (private render state), the device's own |
++
++### Dual-source blending
++
++A fragment function's second output for colour attachment 0 is the blend's second source where
++the device reports the feature below. Elsewhere the translator refuses a pipeline whose blend
++reads it, and lowers in the fragment function the extended-range blends that would take it.
++
++| Dual-source feature | Structure | Used for |
++|---|---|---|
++| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
++
+ ### Quad control
+ 
+ A fragment function whose group operations read, combine or count other lanes has one form: its
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..174dcffdda9781354eb4ed2a61956031315bb013 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -628,7 +628,7 @@ impl Arrays {
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null buffer view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&writes, &[]) };
++        unsafe { crate::stand::update(device, &writes) };
+     }
+ 
+     /// Whether the texture of `owner` still owns `index`: the elements there are its own, not a
+@@ -755,7 +755,7 @@ impl Arrays {
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
++        unsafe { crate::stand::update(device, &writes[..count]) };
+     }
+ 
+     /// Writes texture `index`'s second element, the sampled-texture array's at `index` plus
+@@ -778,7 +778,7 @@ impl Arrays {
+         // SAFETY: the caller's contract; the binding is update-after-bind and
+         // update-unused-while-pending, the element is the index's owner's alone, and a null image
+         // view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&[write], &[]) };
++        unsafe { crate::stand::update(device, &[write]) };
+     }
+ 
+     /// Places a sampler state or a constexpr sampler at `index` ([`Grants::place`]) and writes its
+@@ -1015,7 +1015,7 @@ impl Arrays {
+         // SAFETY: the caller's contract; the binding is update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&[write], &[]) };
++        unsafe { crate::stand::update(device, &[write]) };
+     }
+ 
+     /// Writes elements at `index` of the sampler arrays, each `(array, sampler)`, the array 0
+@@ -1068,7 +1068,7 @@ impl Arrays {
+             .collect();
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile.
+-        unsafe { device.update_descriptor_sets(&writes, &[]) };
++        unsafe { crate::stand::update(device, &writes) };
+     }
+ 
+     /// Destroys set 1.
+@@ -1452,7 +1452,7 @@ pub(crate) unsafe fn make_plane_set(
+     let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
+     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
+     // descriptor under `nullDescriptor`.
+-    unsafe { device.update_descriptor_sets(&writes, &[]) };
++    unsafe { crate::stand::update(device, &writes) };
+     Ok((pool, set))
+ }
+ 
+@@ -1476,7 +1476,7 @@ unsafe fn write_plane(
+     // SAFETY: the caller's contract; the binding is update-after-bind and
+     // update-unused-while-pending, the element is the index's owner's alone, and a null image view
+     // is a null descriptor under `nullDescriptor`.
+-    unsafe { device.update_descriptor_sets(&[write], &[]) };
++    unsafe { crate::stand::update(device, &[write]) };
+ }
+ 
+ /// A null second-plane element: no view, in the layout every device takes for a sampled image.
+@@ -1574,7 +1574,7 @@ unsafe fn fill(
+     ];
+     // SAFETY: the caller's contract; a null image or buffer view is a null descriptor under
+     // `nullDescriptor`, and each sampler is the device's.
+-    unsafe { device.update_descriptor_sets(&writes, &[]) };
++    unsafe { crate::stand::update(device, &writes) };
+ }
+ 
+ /// The write of `views` into texel-buffer `binding` of `set`, from its first element.
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index d452ac7c6065da0814908e70b9f858874455b280..0d00c8b411dc2f7596cd715e7d29d7965accdcb8 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -384,7 +384,7 @@ impl Held {
+                     .buffer_info(&infos[..descriptors.len()]);
+                 // SAFETY: the set is the command buffer's, which no pending work names: its pool
+                 // came back from a retired command buffer or is new.
+-                unsafe { core.device.update_descriptor_sets(&[write], &[]) };
++                unsafe { crate::stand::update(&core.device, &[write]) };
+                 self.set = Some(set);
+                 self.descriptors.clear();
+                 self.descriptors.extend_from_slice(descriptors);
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 960f43237aa562f3be45a6e57be98710b65f6eaf..bc683ed1eb6030a24580a0bae20a1d0bbca6467c 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -724,10 +724,12 @@ impl Device {
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+             .push_next(&mut vulkan13)
+-            .push_next(&mut robustness2)
+             .push_next(&mut line_rasterization);
+         // An optional extension's structure goes in only where the extension is enabled.
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
++        if enabled(ash::ext::robustness2::NAME) {
++            features = features.push_next(&mut robustness2);
++        }
+         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
+             features = features.push_next(&mut maximal_reconvergence);
+         }
+@@ -843,6 +845,19 @@ impl Device {
+         // A device without the attachment feedback loop reads a colour attachment at the
+         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
+         let inputs = !capabilities.feedback_loop;
++        // A device without null descriptors holds a stand-in where every other device holds one
++        // (`crate::stand`); they are made, and cleared on queue 0, before set 1 is written.
++        if capabilities.features.robustness2.null_descriptor != vk::TRUE {
++            // SAFETY: the device was made from `raw` with queues of `family`, of graphics and
++            // compute, and nothing else uses them yet.
++            if let Err(error) =
++                unsafe { crate::stand::Stand::new(vk_instance, raw, &device, family) }
++            {
++                // SAFETY: nothing made from the device is left.
++                unsafe { device.destroy_device(None) };
++                return Err(error);
++            }
++        }
+         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
+         // queues' family, its push limit holds the window, and its limits the second-plane array
+         // where `planes`.
+@@ -857,8 +872,11 @@ impl Device {
+         let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+             Ok(made) => made,
+             Err(error) => {
+-                // SAFETY: nothing made from the device is left.
+-                unsafe { device.destroy_device(None) };
++                // SAFETY: nothing made from the device is left but its stand-ins, unused.
++                unsafe {
++                    crate::stand::forget(&device);
++                    device.destroy_device(None);
++                }
+                 return Err(error);
+             }
+         };
+@@ -2214,6 +2232,7 @@ impl Drop for Core {
+             self.arrays.destroy(&self.device, &self.counters);
+             self.done.destroy(&self.device);
+             let zero_source = filler.is_some_and(|mut filler| filler.destroy(&self.device));
++            crate::stand::forget(&self.device);
+             self.device.destroy_device(None);
+             zero_source
+         };
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 07c04c5b7f4ff35115146cf667d2578f5cbe509e..c8fa6bd89df0ee8b6211d990a43e76b107c4cf4d 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -24,13 +24,10 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
+ /// them: the listing of portability devices, which the floor then checks as it checks any device.
+ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
+ 
+-/// The device extensions the runtime requires and device creation enables: presenting, null
+-/// descriptors and image reads out of range answered by the device, the GPU's clock read with
+-/// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
+-/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
++/// The device extensions the runtime requires and device creation enables: presenting, and lines
++/// drawn by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+     ash::khr::swapchain::NAME,
+-    ash::ext::robustness2::NAME,
+     ash::ext::line_rasterization::NAME,
+ ];
+ 
+@@ -75,8 +72,13 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+ /// feature where the device reports it, which adds no form and no state of the runtime's, and
+ /// `VK_EXT_sample_locations`, which has no feature, through which
+ /// a render pass rasterizes at the sample positions its descriptor sets, where its properties
+-/// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
++/// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)). And
++/// `VK_EXT_robustness2`, for null descriptors and image reads out of range answered by the device
++/// (`nullDescriptor`, `robustImageAccess2`) where it reports them: a device that does not list it
++/// (ARM's Immortalis-G925 driver `v1.r49p1`) holds stand-ins for null descriptors
++/// (`crate::stand`), and its shaders check image reads.
+ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
++    ash::ext::robustness2::NAME,
+     ash::khr::shader_maximal_reconvergence::NAME,
+     ash::khr::shader_subgroup_uniform_control_flow::NAME,
+     ash::khr::shader_quad_control::NAME,
+@@ -444,9 +446,9 @@ pub struct Features {
+     /// `VK_KHR_fragment_shader_barycentric`: read where the device lists it, and enabled where it
+     /// reports `fragmentShaderBarycentric` ([`BARYCENTRIC_EXTENSIONS`]).
+     pub barycentric: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
+-    /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` is
+-    /// required, `robustImageAccess2` is enabled where reported, never the robust buffer access
+-    /// beside them.
++    /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` and
++    /// `robustImageAccess2` are enabled where reported (`crate::stand` stands in for null
++    /// descriptors elsewhere), never the robust buffer access beside them.
+     pub robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+     /// `VkPhysicalDevicePortabilitySubsetFeaturesKHR`, of `VK_KHR_portability_subset`: read and
+     /// enabled only where the device lists it, and then only the portability features the floor asks
+@@ -633,10 +635,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
+     // requires it of every device.
+     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
+-    // Every array element no texture owns is a null descriptor: a nil, freed or unowned texture
+-    // index reads zeros, answers 0 to its size queries and drops its writes, as Metal's nil
+-    // texture does, with no code in the shader.
+-    feature!(robustness2.null_descriptor => NullDescriptor),
+     // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
+     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
+     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
+@@ -667,11 +665,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
+     // device.
+     feature!(line_rasterization.bresenham_lines => BresenhamLines),
+-    // A render pipeline's logic operation (private render state), the device's own `logicOp`. A
+-    // device without it would compute the operation in the fragment function, which needs
+-    // fragment interlock or raster-order attachment access, neither in the floor. Every floor
+-    // driver reports it.
+-    feature!(core.logic_op => LogicOp),
+     // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
+     // Roadmap 2022 require it of every device.
+     feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
+@@ -705,10 +698,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+     // of every device.
+     feature!(core.large_points),
+-    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
+-    // blends with its first, as Metal's dual-source blending does. A device without it is below
+-    // the floor.
+-    feature!(core.dual_src_blend => DualSrcBlend),
+     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+     feature!(core.sample_rate_shading => SampleRateShading),
+@@ -881,6 +870,27 @@ pub(crate) const MULTI_VIEWPORTS: &[Feature] = &[feature!(core.multi_viewport =>
+ pub(crate) const VERTEX_STORES: &[Feature] =
+     &[feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics)];
+ 
++/// The feature device creation enables where the device reports it, for null descriptors: every
++/// array element no texture owns, and every buffer binding nothing is bound to, is one, which
++/// reads zeros, answers 0 to its size queries and drops its writes, as Metal's nil texture does,
++/// with no code in the shader. On a device without it (ARM's Mali-G720 and Immortalis-G925
++/// drivers) each such element holds one of the device's stand-ins (`crate::stand`).
++pub(crate) const NULL_DESCRIPTORS: &[Feature] =
++    &[feature!(robustness2.null_descriptor => NullDescriptor)];
++
++/// The feature device creation enables where the device reports it, for a render pipeline's logic
++/// operation (private render state), the device's own `logicOp`. On a device without it the
++/// translator takes `Copy` and `NoOp`, and refuses a pipeline of any other operation
++/// (`pipeline::private_state`). No answer chooses a second form.
++pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
++
++/// The feature device creation enables where the device reports it, for a fragment function's
++/// second output for a colour attachment (`[[color(0), index(1)]]`) blended with its first, as
++/// Metal's dual-source blending does. On a device without it the translator refuses a pipeline
++/// whose blend reads the second source, and lowers in the fragment function the extended-range
++/// blends that would take it. No answer chooses a second form.
++pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] = &[feature!(core.dual_src_blend => DualSrcBlend)];
++
+ /// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
+ /// creation enables where the device lists the extension and reports it: a fragment function whose
+ /// group operations read, combine or count other lanes runs its quads whole
+@@ -1008,6 +1018,9 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     TESS_POINT_SIZES,
+     MULTI_VIEWPORTS,
+     VERTEX_STORES,
++    NULL_DESCRIPTORS,
++    LOGIC_OPS,
++    DUAL_SOURCE_BLENDS,
+     QUAD_CONTROL,
+     PIXEL_INTERLOCK,
+     BARYCENTRICS,
+@@ -1657,6 +1670,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         .chain(TESS_POINT_SIZES)
+         .chain(MULTI_VIEWPORTS)
+         .chain(VERTEX_STORES)
++        .chain(NULL_DESCRIPTORS)
++        .chain(LOGIC_OPS)
++        .chain(DUAL_SOURCE_BLENDS)
+         .chain(QUAD_CONTROL)
+         .chain(PIXEL_INTERLOCK)
+     {
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index cc2e03c2d1bd84b81f4189fa952cc326f228bd33..cfb168ac6a37561cb9ac009319a3ed8c3bb7ec71 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -67,6 +67,7 @@ mod sampler;
+ mod shadow;
+ mod stage;
+ mod staging;
++mod stand;
+ mod submit;
+ mod submit_calls;
+ mod surface;
+diff --git a/crates/metal2vulkan-runtime/src/stand.rs b/crates/metal2vulkan-runtime/src/stand.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2629a5e1c00a5cd711dbc10d5c10679791d8e31
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/stand.rs
+@@ -0,0 +1,540 @@
++//! Stand-ins for null descriptors, on a device that does not report `nullDescriptor`
++//! (`VK_EXT_robustness2`): ARM's Mali-G720 and Immortalis-G925 drivers among them.
++//!
++//! Where the device reports it, a texture, texel-buffer or storage-buffer element no object owns
++//! is a null descriptor (`crate::arrays`, `crate::bound`): it reads zeros, answers 0 to its size
++//! queries and drops its writes. Elsewhere Vulkan has no null descriptor, and every such element
++//! holds one of the device's stand-ins instead ([`Stand`]): a zeroed 1x1 two-dimensional image,
++//! sampled and stored in the general layout; a zeroed buffer, read and written as a storage
++//! buffer; and a view of that buffer, read and written as a uniform or storage texel buffer.
++//!
++//! The answers differ from a null descriptor's where nothing defines them in Metal either (the
++//! Metal Shading Language leaves every member function of a null texture undefined, section
++//! 6.13.18): a stand-in texture answers 1 to its width and height and one level, a read inside it
++//! answers what a write left there (writes are not dropped but kept in the stand-in, which is
++//! the device's alone and holds nothing of an object), and a read outside it answers zero, as
++//! the floor's `robustImageAccess` gives. A function that reads an element of another dimension
++//! (a cube's, a 3D texture's) through the stand-in reads it through a two-dimensional view.
++//!
++//! Every descriptor write of set 0 and set 1 and of set 2 goes through [`update`], which leaves
++//! the writes as they are on a device with null descriptors and takes no lock there, and on one
++//! without them writes each null handle's stand-in in its place. The stand-ins are made with the
++//! device ([`Stand::new`]), cleared on its queue before the device is handed out, and destroyed
++//! with it ([`forget`]).
++
++use crate::error::Error;
++use ash::vk;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Mutex, PoisonError};
++
++/// The bytes of the stand-in buffer: a storage buffer's, and 4,096 texels of
++/// [`TEXEL_FORMAT`] through its view.
++const BYTES: u64 = 64 * 1024;
++
++/// The stand-in image's format: every device samples and stores it (Vulkan's required formats).
++const IMAGE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
++
++/// The stand-in texel view's format: every device reads and writes it as a uniform and a storage
++/// texel buffer (Vulkan's required formats).
++const TEXEL_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
++
++/// A device's stand-ins for null descriptors.
++#[derive(Clone, Copy)]
++pub(crate) struct Stand {
++    image: vk::Image,
++    image_memory: vk::DeviceMemory,
++    view: vk::ImageView,
++    buffer: vk::Buffer,
++    buffer_memory: vk::DeviceMemory,
++    texels: vk::BufferView,
++}
++
++/// The stand-ins of each live device without null descriptors, by its handle.
++static STANDS: Mutex<Vec<(vk::Device, Stand)>> = Mutex::new(Vec::new());
++/// How many devices [`STANDS`] holds: 0 keeps [`update`] off the lock.
++static COUNT: AtomicUsize = AtomicUsize::new(0);
++
++impl Stand {
++    /// Makes `device`'s stand-ins, clears them on queue 0 of `family` and waits for that, and
++    /// registers them for [`update`], each in device-local memory where its requirements allow it.
++    ///
++    /// Err: [`Error::Vulkan`] of the first call that fails; nothing is left made.
++    ///
++    /// # Safety
++    ///
++    /// `device` is live, `family` is a queue family it was made with, of graphics and compute,
++    /// and no other thread uses its queue 0 meanwhile.
++    pub(crate) unsafe fn new(
++        instance: &ash::Instance,
++        physical: vk::PhysicalDevice,
++        device: &ash::Device,
++        family: u32,
++    ) -> Result<(), Error> {
++        let mut made = Partial::default();
++        // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
++        let result = unsafe { made.make(instance, physical, device, family) };
++        match result {
++            Ok(stand) => {
++                let mut stands = STANDS.lock().unwrap_or_else(PoisonError::into_inner);
++                stands.push((device.handle(), stand));
++                COUNT.store(stands.len(), Ordering::Release);
++                Ok(())
++            }
++            Err(error) => {
++                // SAFETY: nothing uses what was made.
++                unsafe { made.destroy(device) };
++                Err(error)
++            }
++        }
++    }
++}
++
++/// Destroys `device`'s stand-ins, where it has them.
++///
++/// # Safety
++///
++/// The device is idle, and no descriptor that holds a stand-in is used again.
++pub(crate) unsafe fn forget(device: &ash::Device) {
++    let stand = {
++        let mut stands = STANDS.lock().unwrap_or_else(PoisonError::into_inner);
++        let at = stands
++            .iter()
++            .position(|(handle, _)| *handle == device.handle());
++        let stand = at.map(|at| stands.swap_remove(at).1);
++        COUNT.store(stands.len(), Ordering::Release);
++        stand
++    };
++    if let Some(stand) = stand {
++        let made = Partial {
++            image: Some(stand.image),
++            image_memory: Some(stand.image_memory),
++            view: Some(stand.view),
++            buffer: Some(stand.buffer),
++            buffer_memory: Some(stand.buffer_memory),
++            texels: Some(stand.texels),
++        };
++        // SAFETY: the caller's contract.
++        unsafe { made.destroy(device) };
++    }
++}
++
++/// `device`'s stand-ins, where it has them.
++fn of(device: &ash::Device) -> Option<Stand> {
++    if COUNT.load(Ordering::Acquire) == 0 {
++        return None;
++    }
++    let stands = STANDS.lock().unwrap_or_else(PoisonError::into_inner);
++    (stands.iter())
++        .find(|(handle, _)| *handle == device.handle())
++        .map(|&(_, stand)| stand)
++}
++
++/// `vkUpdateDescriptorSets` of `writes`, with no copies: as they are on a device with null
++/// descriptors, and on one without them with each null image view, buffer view and buffer
++/// written as its stand-in (the module docs), a stand-in image in the general layout.
++///
++/// # Safety
++///
++/// As `vkUpdateDescriptorSets` of `writes`.
++pub(crate) unsafe fn update(device: &ash::Device, writes: &[vk::WriteDescriptorSet<'_>]) {
++    let Some(stand) = of(device) else {
++        // SAFETY: the caller's contract.
++        return unsafe { device.update_descriptor_sets(writes, &[]) };
++    };
++    // Each write's own copy of its elements where it holds a null handle, kept until the call.
++    let mut images: Vec<Vec<vk::DescriptorImageInfo>> = Vec::new();
++    let mut texels: Vec<Vec<vk::BufferView>> = Vec::new();
++    let mut buffers: Vec<Vec<vk::DescriptorBufferInfo>> = Vec::new();
++    let mut out: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(writes.len());
++    for write in writes {
++        let count = write.descriptor_count as usize;
++        let mut write = *write;
++        match write.descriptor_type {
++            vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE
++                if !write.p_image_info.is_null() =>
++            {
++                // SAFETY: the caller's contract: `count` image infos at the pointer.
++                let infos = unsafe { elements(write.p_image_info, count) };
++                if infos
++                    .iter()
++                    .any(|info| info.image_view == vk::ImageView::null())
++                {
++                    let owned: Vec<vk::DescriptorImageInfo> = (infos.iter())
++                        .map(|&info| {
++                            if info.image_view == vk::ImageView::null() {
++                                info.image_view(stand.view)
++                                    .image_layout(vk::ImageLayout::GENERAL)
++                            } else {
++                                info
++                            }
++                        })
++                        .collect();
++                    write.p_image_info = owned.as_ptr();
++                    images.push(owned);
++                }
++            }
++            vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER
++                if !write.p_texel_buffer_view.is_null() =>
++            {
++                // SAFETY: the caller's contract: `count` buffer views at the pointer.
++                let views = unsafe { elements(write.p_texel_buffer_view, count) };
++                if views.contains(&vk::BufferView::null()) {
++                    let owned: Vec<vk::BufferView> = (views.iter())
++                        .map(|&view| {
++                            if view == vk::BufferView::null() {
++                                stand.texels
++                            } else {
++                                view
++                            }
++                        })
++                        .collect();
++                    write.p_texel_buffer_view = owned.as_ptr();
++                    texels.push(owned);
++                }
++            }
++            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
++                if !write.p_buffer_info.is_null() =>
++            {
++                // SAFETY: the caller's contract: `count` buffer infos at the pointer.
++                let infos = unsafe { elements(write.p_buffer_info, count) };
++                if infos.iter().any(|info| info.buffer == vk::Buffer::null()) {
++                    let owned: Vec<vk::DescriptorBufferInfo> = (infos.iter())
++                        .map(|&info| {
++                            if info.buffer == vk::Buffer::null() {
++                                vk::DescriptorBufferInfo {
++                                    buffer: stand.buffer,
++                                    offset: 0,
++                                    range: vk::WHOLE_SIZE,
++                                }
++                            } else {
++                                info
++                            }
++                        })
++                        .collect();
++                    write.p_buffer_info = owned.as_ptr();
++                    buffers.push(owned);
++                }
++            }
++            _ => {}
++        }
++        out.push(write);
++    }
++    // SAFETY: the caller's contract; each stand-in is live and the device's, its image in the
++    // general layout since `Stand::new`, and each copy outlives the call.
++    unsafe { device.update_descriptor_sets(&out, &[]) };
++    drop((images, texels, buffers));
++}
++
++/// The `count` elements of a write's host array at `at`, copied: the caller's own descriptor
++/// infos, never memory the device writes. Bound: `count`, a write's descriptor count.
++///
++/// # Safety
++///
++/// `count` live elements are at `at`.
++unsafe fn elements<T: Copy>(at: *const T, count: usize) -> Vec<T> {
++    // SAFETY: the caller's contract.
++    (0..count).map(|index| unsafe { *at.add(index) }).collect()
++}
++
++/// What [`Stand::new`] has made so far.
++#[derive(Default)]
++struct Partial {
++    image: Option<vk::Image>,
++    image_memory: Option<vk::DeviceMemory>,
++    view: Option<vk::ImageView>,
++    buffer: Option<vk::Buffer>,
++    buffer_memory: Option<vk::DeviceMemory>,
++    texels: Option<vk::BufferView>,
++}
++
++/// The memory type for `requirements`: the first device-local type they allow, else the first
++/// they allow.
++fn memory_type(
++    properties: &vk::PhysicalDeviceMemoryProperties,
++    requirements: &vk::MemoryRequirements,
++) -> u32 {
++    let allowed = |index: u32| requirements.memory_type_bits & (1 << index) != 0;
++    let types = &properties.memory_types[..properties.memory_type_count as usize];
++    (0u32..)
++        .zip(types)
++        .find(|(index, ty)| {
++            allowed(*index) && (ty.property_flags).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
++        })
++        .map(|(index, _)| index)
++        .unwrap_or_else(|| requirements.memory_type_bits.trailing_zeros())
++}
++
++impl Partial {
++    /// # Safety
++    ///
++    /// As [`Stand::new`].
++    unsafe fn make(
++        &mut self,
++        instance: &ash::Instance,
++        physical: vk::PhysicalDevice,
++        device: &ash::Device,
++        family: u32,
++    ) -> Result<Stand, Error> {
++        // SAFETY: the caller's contract: `physical` is the device's.
++        let properties = unsafe { instance.get_physical_device_memory_properties(physical) };
++        let info = vk::ImageCreateInfo::default()
++            .image_type(vk::ImageType::TYPE_2D)
++            .format(IMAGE_FORMAT)
++            .extent(vk::Extent3D {
++                width: 1,
++                height: 1,
++                depth: 1,
++            })
++            .mip_levels(1)
++            .array_layers(1)
++            .samples(vk::SampleCountFlags::TYPE_1)
++            .tiling(vk::ImageTiling::OPTIMAL)
++            .usage(
++                vk::ImageUsageFlags::SAMPLED
++                    | vk::ImageUsageFlags::STORAGE
++                    | vk::ImageUsageFlags::TRANSFER_DST,
++            )
++            .sharing_mode(vk::SharingMode::EXCLUSIVE)
++            .initial_layout(vk::ImageLayout::UNDEFINED);
++        // SAFETY: the device is live, and every device samples and stores the format.
++        let image =
++            unsafe { device.create_image(&info, None) }.map_err(Error::vulkan("vkCreateImage"))?;
++        self.image = Some(image);
++        // SAFETY: the image is the device's.
++        let requirements = unsafe { device.get_image_memory_requirements(image) };
++        let info = vk::MemoryAllocateInfo::default()
++            .allocation_size(requirements.size)
++            .memory_type_index(memory_type(&properties, &requirements));
++        // SAFETY: the device is live.
++        let memory = unsafe { device.allocate_memory(&info, None) }
++            .map_err(Error::vulkan("vkAllocateMemory"))?;
++        self.image_memory = Some(memory);
++        // SAFETY: the memory is new and of a type the image allows.
++        unsafe { device.bind_image_memory(image, memory, 0) }
++            .map_err(Error::vulkan("vkBindImageMemory"))?;
++        let info = vk::ImageViewCreateInfo::default()
++            .image(image)
++            .view_type(vk::ImageViewType::TYPE_2D)
++            .format(IMAGE_FORMAT)
++            .subresource_range(color_range());
++        // SAFETY: the image is the device's, bound to memory.
++        let view = unsafe { device.create_image_view(&info, None) }
++            .map_err(Error::vulkan("vkCreateImageView"))?;
++        self.view = Some(view);
++
++        let info = vk::BufferCreateInfo::default()
++            .size(BYTES)
++            .usage(
++                vk::BufferUsageFlags::STORAGE_BUFFER
++                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
++                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
++                    | vk::BufferUsageFlags::TRANSFER_DST,
++            )
++            .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        // SAFETY: the device is live.
++        let buffer = unsafe { device.create_buffer(&info, None) }
++            .map_err(Error::vulkan("vkCreateBuffer"))?;
++        self.buffer = Some(buffer);
++        // SAFETY: the buffer is the device's.
++        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
++        let info = vk::MemoryAllocateInfo::default()
++            .allocation_size(requirements.size)
++            .memory_type_index(memory_type(&properties, &requirements));
++        // SAFETY: the device is live.
++        let memory = unsafe { device.allocate_memory(&info, None) }
++            .map_err(Error::vulkan("vkAllocateMemory"))?;
++        self.buffer_memory = Some(memory);
++        // SAFETY: the memory is new and of a type the buffer allows.
++        unsafe { device.bind_buffer_memory(buffer, memory, 0) }
++            .map_err(Error::vulkan("vkBindBufferMemory"))?;
++        let info = vk::BufferViewCreateInfo::default()
++            .buffer(buffer)
++            .format(TEXEL_FORMAT)
++            .offset(0)
++            .range(vk::WHOLE_SIZE);
++        // SAFETY: the buffer is the device's, bound to memory, and every device reads and
++        // writes the format as texels.
++        let texels = unsafe { device.create_buffer_view(&info, None) }
++            .map_err(Error::vulkan("vkCreateBufferView"))?;
++        self.texels = Some(texels);
++
++        // SAFETY: the caller's contract.
++        unsafe { clear(device, family, image, buffer) }?;
++        Ok(Stand {
++            image,
++            image_memory: self.image_memory.expect("made above"),
++            view,
++            buffer,
++            buffer_memory: memory,
++            texels,
++        })
++    }
++
++    /// # Safety
++    ///
++    /// Nothing uses what was made.
++    unsafe fn destroy(&self, device: &ash::Device) {
++        // SAFETY: the caller's contract.
++        unsafe {
++            if let Some(texels) = self.texels {
++                device.destroy_buffer_view(texels, None);
++            }
++            if let Some(buffer) = self.buffer {
++                device.destroy_buffer(buffer, None);
++            }
++            if let Some(memory) = self.buffer_memory {
++                device.free_memory(memory, None);
++            }
++            if let Some(view) = self.view {
++                device.destroy_image_view(view, None);
++            }
++            if let Some(image) = self.image {
++                device.destroy_image(image, None);
++            }
++            if let Some(memory) = self.image_memory {
++                device.free_memory(memory, None);
++            }
++        }
++    }
++}
++
++/// The one colour level and layer of the stand-in image.
++fn color_range() -> vk::ImageSubresourceRange {
++    vk::ImageSubresourceRange {
++        aspect_mask: vk::ImageAspectFlags::COLOR,
++        base_mip_level: 0,
++        level_count: 1,
++        base_array_layer: 0,
++        layer_count: 1,
++    }
++}
++
++/// Clears `image` to zero and moves it to the general layout, and fills `buffer` with zeros, on
++/// queue 0 of `family`, and waits for that.
++///
++/// # Safety
++///
++/// As [`Stand::new`]; `image` and `buffer` are the device's, bound, and unused.
++unsafe fn clear(
++    device: &ash::Device,
++    family: u32,
++    image: vk::Image,
++    buffer: vk::Buffer,
++) -> Result<(), Error> {
++    let info = vk::CommandPoolCreateInfo::default()
++        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
++        .queue_family_index(family);
++    // SAFETY: the device is live, and `family` is one of its queues'.
++    let pool = unsafe { device.create_command_pool(&info, None) }
++        .map_err(Error::vulkan("vkCreateCommandPool"))?;
++    // SAFETY: the pool is the device's, and destroyed here alone.
++    let result = unsafe { record_and_wait(device, family, pool, image, buffer) };
++    // SAFETY: the work is done or was never submitted; destroying the pool frees its buffer.
++    unsafe { device.destroy_command_pool(pool, None) };
++    result
++}
++
++/// [`clear`]'s work, recorded in a command buffer of `pool`.
++///
++/// # Safety
++///
++/// As [`clear`]; `pool` is the device's, of `family`.
++unsafe fn record_and_wait(
++    device: &ash::Device,
++    family: u32,
++    pool: vk::CommandPool,
++    image: vk::Image,
++    buffer: vk::Buffer,
++) -> Result<(), Error> {
++    let info = vk::CommandBufferAllocateInfo::default()
++        .command_pool(pool)
++        .level(vk::CommandBufferLevel::PRIMARY)
++        .command_buffer_count(1);
++    // SAFETY: the pool is the device's.
++    let command = unsafe { device.allocate_command_buffers(&info) }
++        .map_err(Error::vulkan("vkAllocateCommandBuffers"))?[0];
++    let begin =
++        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
++    // SAFETY: the command buffer is new.
++    unsafe { device.begin_command_buffer(command, &begin) }
++        .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
++    let range = color_range();
++    let to_transfer = [vk::ImageMemoryBarrier::default()
++        .src_access_mask(vk::AccessFlags::empty())
++        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++        .old_layout(vk::ImageLayout::UNDEFINED)
++        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .image(image)
++        .subresource_range(range)];
++    let to_general = [vk::ImageMemoryBarrier::default()
++        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
++        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++        .new_layout(vk::ImageLayout::GENERAL)
++        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .image(image)
++        .subresource_range(range)];
++    let filled = [vk::BufferMemoryBarrier::default()
++        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
++        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .buffer(buffer)
++        .offset(0)
++        .size(vk::WHOLE_SIZE)];
++    // SAFETY: the command buffer is recording; the image and buffer are the device's, unused, and
++    // the image is in the layouts the barriers name.
++    unsafe {
++        device.cmd_pipeline_barrier(
++            command,
++            vk::PipelineStageFlags::TOP_OF_PIPE,
++            vk::PipelineStageFlags::TRANSFER,
++            vk::DependencyFlags::empty(),
++            &[],
++            &[],
++            &to_transfer,
++        );
++        device.cmd_clear_color_image(
++            command,
++            image,
++            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++            &vk::ClearColorValue { float32: [0.0; 4] },
++            &[range],
++        );
++        device.cmd_fill_buffer(command, buffer, 0, vk::WHOLE_SIZE, 0);
++        device.cmd_pipeline_barrier(
++            command,
++            vk::PipelineStageFlags::TRANSFER,
++            vk::PipelineStageFlags::ALL_COMMANDS,
++            vk::DependencyFlags::empty(),
++            &[],
++            &filled,
++            &to_general,
++        );
++    }
++    // SAFETY: the command buffer is recording.
++    unsafe { device.end_command_buffer(command) }.map_err(Error::vulkan("vkEndCommandBuffer"))?;
++    // SAFETY: the device is live.
++    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
++        .map_err(Error::vulkan("vkCreateFence"))?;
++    let commands = [command];
++    let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
++    // SAFETY: the caller's contract: no other thread uses queue 0 of `family` meanwhile.
++    let result = unsafe {
++        let queue = device.get_device_queue(family, 0);
++        device
++            .queue_submit(queue, &submit, fence)
++            .map_err(Error::vulkan("vkQueueSubmit"))
++            .and_then(|()| {
++                device
++                    .wait_for_fences(&[fence], true, u64::MAX)
++                    .map_err(Error::vulkan("vkWaitForFences"))
++            })
++    };
++    // SAFETY: the fence's work is done, or was never submitted.
++    unsafe { device.destroy_fence(fence, None) };
++    result
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index db8463d2221b323fdd7579a629e073d66c2cdf01..800391313ab0271a06ee2d5edfeefbfacc31dcbd 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -145,8 +145,9 @@ pub(super) fn at_the_floor() -> Queried {
+             .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
+             .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
+         features,
+-        extensions: DEVICE_EXTENSIONS
+-            .iter()
++        // `VK_EXT_robustness2` is listed, as most floor drivers list it, for `nullDescriptor`.
++        extensions: (DEVICE_EXTENSIONS.iter())
++            .chain([&ash::ext::robustness2::NAME])
+             .map(|&name| name.to_owned())
+             .collect(),
+         families: vec![vk::QueueFamilyProperties {
+@@ -420,7 +421,10 @@ fn a_device_at_the_floor_is_above_it() {
+     assert!(!capabilities.subgroup_uniform_control_flow);
+     assert!(!capabilities.texel_offset_operand);
+     assert!(!capabilities.robust_image_access2);
+-    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
++    // The floor's, and `VK_EXT_robustness2`, which the device lists.
++    let mut expected = DEVICE_EXTENSIONS.to_vec();
++    expected.push(ash::ext::robustness2::NAME);
++    assert_eq!(capabilities.extensions, expected);
+     assert_eq!(capabilities.queue_family, 0);
+     assert_eq!(
+         choose(&capabilities.memory, u32::MAX),
+@@ -493,17 +497,23 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+     let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
+     assert_eq!(named.len(), 4, "{named:?}");
+     assert!(named[0].contains("shaderOutputLayer"), "{named:?}");
+-    assert!(named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")), "{named:?}");
++    assert!(
++        named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")),
++        "{named:?}"
++    );
+     let capabilities =
+         crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
+     // Left off, not asked of the device: the translator refuses what would write `Layer`.
+-    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::FALSE);
++    assert_eq!(
++        capabilities.features.vulkan12.shader_output_layer,
++        vk::FALSE
++    );
+ }
+ 
+ #[test]
+ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
+-    let capabilities = crate::floor::decide_under(&at_the_floor(), true)
+-        .unwrap_or_else(|below| panic!("{below}"));
++    let capabilities =
++        crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
+     assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
+     // Workgroups under 512 are under it too, and so is everything else the floor asks for.
+     let mut device = under_the_floor_as_a_g78();
+@@ -520,9 +530,8 @@ fn each_missing_feature_is_named() {
+     const V12: &str = "VkPhysicalDeviceVulkan12Features";
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+-    const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 62] = [
++    let cases: [(Clear, Missing); 59] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -683,10 +692,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.tessellation_shader = vk::FALSE,
+             feature(CORE, "tessellationShader"),
+         ),
+-        (
+-            |f| f.core.dual_src_blend = vk::FALSE,
+-            feature(CORE, "dualSrcBlend"),
+-        ),
+         (
+             |f| f.core.sample_rate_shading = vk::FALSE,
+             feature(CORE, "sampleRateShading"),
+@@ -735,10 +740,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan13.maintenance4 = vk::FALSE,
+             feature(V13, "maintenance4"),
+         ),
+-        (
+-            |f| f.robustness2.null_descriptor = vk::FALSE,
+-            feature(ROBUSTNESS2, "nullDescriptor"),
+-        ),
+         (
+             |f| f.core.sampler_anisotropy = vk::FALSE,
+             feature(CORE, "samplerAnisotropy"),
+@@ -755,7 +756,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.shader_image_gather_extended = vk::FALSE,
+             feature(CORE, "shaderImageGatherExtended"),
+         ),
+-        (|f| f.core.logic_op = vk::FALSE, feature(CORE, "logicOp")),
+         (
+             |f| f.core.full_draw_index_uint32 = vk::FALSE,
+             feature(CORE, "fullDrawIndexUint32"),
+@@ -1328,7 +1328,6 @@ fn every_missing_item_is_named_at_once() {
+         below.missing,
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+-            Missing::Extension(ash::ext::robustness2::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+@@ -1351,7 +1350,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -1366,7 +1365,11 @@ fn every_missing_item_is_named_at_once() {
+ fn an_optional_extension_is_enabled_where_listed() {
+     for &extension in OPTIONAL_EXTENSIONS {
+         let mut device = at_the_floor();
+-        device.extensions.push(extension.to_owned());
++        // `VK_EXT_robustness2` the device lists already (`at_the_floor`).
++        let listed = extension == ash::ext::robustness2::NAME;
++        if !listed {
++            device.extensions.push(extension.to_owned());
++        }
+         if extension == ash::khr::portability_subset::NAME {
+             for feature in PORTABILITY {
+                 *(feature.field)(&mut device.features) = vk::TRUE;
+@@ -1374,7 +1377,10 @@ fn an_optional_extension_is_enabled_where_listed() {
+         }
+         let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+         let mut expected = DEVICE_EXTENSIONS.to_vec();
+-        expected.push(extension);
++        expected.push(ash::ext::robustness2::NAME);
++        if !listed {
++            expected.push(extension);
++        }
+         assert_eq!(capabilities.extensions, expected);
+     }
+ }
+@@ -2252,6 +2258,18 @@ fn the_readme_states_the_floor() {
+             ["Vertex-store feature", "Structure", "Used for"],
+             VERTEX_STORES,
+         ),
++        (
++            ["Null-descriptor feature", "Structure", "Used for"],
++            crate::floor::NULL_DESCRIPTORS,
++        ),
++        (
++            ["Logic-operation feature", "Structure", "Used for"],
++            crate::floor::LOGIC_OPS,
++        ),
++        (
++            ["Dual-source feature", "Structure", "Used for"],
++            crate::floor::DUAL_SOURCE_BLENDS,
++        ),
+         (
+             ["Quad-control feature", "Structure", "Used for"],
+             QUAD_CONTROL,
+@@ -2362,8 +2380,9 @@ fn the_floor_profile_states_exactly_the_floor() {
+         .keys()
+         .cloned()
+         .collect();
+-    let code: BTreeSet<String> = DEVICE_EXTENSIONS
+-        .iter()
++    // The profile states `VK_EXT_robustness2` too, which left the floor with null descriptors.
++    let code: BTreeSet<String> = (DEVICE_EXTENSIONS.iter())
++        .chain([&ash::ext::robustness2::NAME])
+         .map(|name| name.to_string_lossy().into_owned())
+         .collect();
+     assert_eq!(stated, code, "the profile's extensions");
+@@ -2379,8 +2398,12 @@ fn the_floor_profile_states_exactly_the_floor() {
+             stated.insert((structure.clone(), member.clone()));
+         }
+     }
+-    let code: BTreeSet<(String, String)> = REQUIRED
+-        .iter()
++    // The profile states the three features a device without null descriptors, logic operations
++    // or dual-source blends leaves off as well: the translator's tables are made against it.
++    let code: BTreeSet<(String, String)> = (REQUIRED.iter())
++        .chain(crate::floor::NULL_DESCRIPTORS)
++        .chain(crate::floor::LOGIC_OPS)
++        .chain(crate::floor::DUAL_SOURCE_BLENDS)
+         .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
+         .collect();
+     assert_eq!(stated, code, "the profile's features");
+@@ -2787,11 +2810,53 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+     );
+     assert_eq!(capabilities.features.core.multi_viewport, vk::FALSE);
+     assert_eq!(
+-        capabilities.features.core.vertex_pipeline_stores_and_atomics,
++        capabilities
++            .features
++            .core
++            .vertex_pipeline_stores_and_atomics,
+         vk::FALSE
+     );
+-    assert_eq!(
+-        capabilities.features.robustness2.null_descriptor,
+-        vk::TRUE
+-    );
++    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
++}
++
++/// A Mali-G720- or Immortalis-G925-shaped device (lacking `nullDescriptor`, `logicOp` and
++/// `dualSrcBlend`) is above the floor, with the three left off: the runtime stands in for null
++/// descriptors (`crate::stand`), and the translator refuses the pipelines that need the other two.
++#[test]
++fn a_device_without_null_descriptors_logic_ops_or_dual_source_blends_is_above_the_floor() {
++    let mut device = at_the_floor();
++    device.features.robustness2.null_descriptor = vk::FALSE;
++    device.features.core.logic_op = vk::FALSE;
++    device.features.core.dual_src_blend = vk::FALSE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::FALSE);
++    assert_eq!(capabilities.features.core.logic_op, vk::FALSE);
++    assert_eq!(capabilities.features.core.dual_src_blend, vk::FALSE);
++    // Reported, each is enabled.
++    let capabilities = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
++    assert_eq!(capabilities.features.core.logic_op, vk::TRUE);
++    assert_eq!(capabilities.features.core.dual_src_blend, vk::TRUE);
++}
++
++/// An Immortalis-G925 as its driver `v1.r49p1` is: `VK_EXT_robustness2` not listed, so neither
++/// `nullDescriptor` nor `robustImageAccess2`. It is above the floor, without the extension.
++#[test]
++fn a_device_without_robustness2_is_above_the_floor_without_it() {
++    let mut device = at_the_floor();
++    device
++        .extensions
++        .retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
++    device.features.robustness2 = Default::default();
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities
++        .extensions
++        .contains(&ash::ext::robustness2::NAME));
++    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::FALSE);
++    assert!(!capabilities.robust_image_access2);
++    // Listed, it is enabled.
++    let capabilities = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
++    assert!(capabilities
++        .extensions
++        .contains(&ash::ext::robustness2::NAME));
+ }
