@@ -23,6 +23,8 @@ if [ -x "$CXX" ]; then
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
@@ -35,15 +37,22 @@ if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
 fi
+# socktest needs nothing of Android either.
+if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/darwin.cpp -o build/host/socktest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/socktest
   build/host/pathtest
   build/host/fdtest
+  build/host/socktest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/socktest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
+adb shell /data/local/tmp/idroid/socktest
 adb shell /data/local/tmp/idroid/locktest

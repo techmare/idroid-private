@@ -209,8 +209,8 @@ struct Address {
 };
 
 int message_flags(uint32_t flags) {
-  return ((flags & 2) ? MSG_PEEK : 0) | ((flags & 0x40) ? MSG_WAITALL : 0) |
-         ((flags & 0x80) ? MSG_DONTWAIT : 0);
+  return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
+         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0);
 }
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
