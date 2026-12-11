@@ -40,6 +40,8 @@ struct Start {
   uint32_t port;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
+  bool has_base_mask = false;
+  cpu_set_t base_mask{};
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -47,6 +49,7 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
+  if (s.has_base_mask) cpu_topo::set_thread_baseline(s.base_mask);
   ThreadHost* th = thread_prepare();
   th->thread_port = s.port;
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -246,6 +249,7 @@ void start_worker(const Request& rq) {
   auto* s = new Start{{}, w->port};
   s->kevent_flags = rq.upcall_flags;
   s->worker = w;
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask);
   w->constrained = constrained;
   w->req = rq;
   pthread_attr_t attr;
@@ -405,6 +409,7 @@ void kevent_request(bool manager) {
 
 void spawn(const GuestRegs& r, uint32_t port) {
   auto* s = new Start{r, port};
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

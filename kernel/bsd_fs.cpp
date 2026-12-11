@@ -1301,6 +1301,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int who = static_cast<int>(a[1]);
       int prio = static_cast<int>(static_cast<int32_t>(a[2]));
       if (who == 0) {
+        // PRIO_DARWIN_THREAD (3), PRIO_DARWIN_PROCESS (4), PRIO_DARWIN_BG (0x1000)
+        // per XNU bsd/sys/resource.h; THREAD_QOS_* indexes per osfmk/mach/thread_policy_private.h.
         if (which == 3) {  // PRIO_DARWIN_THREAD
           if (prio == 0x1000) cpu_topo::apply_qos(2);       // THREAD_QOS_BACKGROUND
           else if (prio == 0) cpu_topo::apply_qos(4);       // THREAD_QOS_DEFAULT

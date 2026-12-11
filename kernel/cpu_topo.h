@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "lock.h"
+
 namespace idroid::cpu_topo {
 
 struct Info {
@@ -30,9 +32,20 @@ struct Info {
   cpu_set_t e_mask;
 };
 
+struct ThreadSched {
+  int tid = 0;
+  cpu_set_t base{};
+  int8_t req_tier = 1;  // THREAD_QOS_DEFAULT
+};
+
 inline Info g_info;
 inline bool g_initialized = false;
-inline std::atomic<bool> g_proc_bg{false};  // set by setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+inline std::atomic<bool> g_proc_bg{false};  // PRIO_DARWIN_PROCESS + PRIO_DARWIN_BG (bsd/sys/resource.h)
+inline Lock g_sched_lock;
+inline int g_sched_pid = 0;
+constexpr int kMaxTrackedThreads = 1024;
+inline ThreadSched g_threads[kMaxTrackedThreads];
+inline int g_nthreads = 0;
 
 inline void parse_cpu_list(const char* s, cpu_set_t* out, int* count) {
   const char* p = s;
@@ -167,8 +180,9 @@ inline const Info& info() {
   return g_info;
 }
 
-// Maps a Darwin thread QoS index (THREAD_QOS_MAINTENANCE=1, BACKGROUND=2, UTILITY=3,
-// DEFAULT=4, USER_INITIATED=5, USER_INTERACTIVE=6) to a scheduling tier (-1..3).
+// Maps a Darwin thread QoS index (osfmk/mach/thread_policy_private.h:
+// THREAD_QOS_MAINTENANCE=1, BACKGROUND=2, UTILITY=3, DEFAULT=4,
+// USER_INITIATED=5, USER_INTERACTIVE=6) to a scheduling tier (-1..3).
 inline int8_t tier_for_qos(uint32_t qos) {
   if (qos >= 6) return 3;   // THREAD_QOS_USER_INTERACTIVE
   if (qos == 5) return 2;   // THREAD_QOS_USER_INITIATED
@@ -187,91 +201,168 @@ inline int nice_for_tier(int8_t tier) {
   }
 }
 
-inline bool baseline_mask(cpu_set_t* out) {
-  static thread_local bool captured = false;
-  static thread_local cpu_set_t base{};
-  if (!captured) {
-    if (sched_getaffinity(0, sizeof base, &base) != 0) return false;
-    captured = true;
+inline void sched_check_fork_locked() {
+  int pid = getpid();
+  if (g_sched_pid != pid) {
+    g_sched_pid = pid;
+    g_nthreads = 0;
+    g_proc_bg.store(false, std::memory_order_relaxed);
   }
-  *out = base;
+}
+
+inline ThreadSched* find_or_add_locked(int tid, const cpu_set_t* explicit_base = nullptr) {
+  sched_check_fork_locked();
+  for (int i = 0; i < g_nthreads; ++i)
+    if (g_threads[i].tid == tid) return &g_threads[i];
+  cpu_set_t base{};
+  if (explicit_base) {
+    base = *explicit_base;
+  } else if (sched_getaffinity(tid, sizeof base, &base) != 0) {
+    return nullptr;
+  }
+  if (g_nthreads < kMaxTrackedThreads) {
+    ThreadSched& s = g_threads[g_nthreads++];
+    s.tid = tid;
+    s.base = base;
+    s.req_tier = 1;
+    return &s;
+  }
+  // Table full: reuse a slot belonging to an exited thread if any.
+  char path[64];
+  for (int i = 0; i < g_nthreads; ++i) {
+    snprintf(path, sizeof path, "/proc/self/task/%d", g_threads[i].tid);
+    if (access(path, F_OK) != 0) {
+      g_threads[i].tid = tid;
+      g_threads[i].base = base;
+      g_threads[i].req_tier = 1;
+      return &g_threads[i];
+    }
+  }
+  return nullptr;
+}
+
+// Returns the calling thread's pre-QoS baseline affinity mask so newly spawned workers
+// inherit the creator's original cpuset rather than a temporarily narrowed QoS mask.
+inline bool capture_baseline(cpu_set_t* out) {
+  const Info& t = info();
+  if (!t.heterogeneous) return false;
+  Hold h(g_sched_lock);
+  ThreadSched* s = find_or_add_locked(static_cast<int>(gettid()));
+  if (!s) return false;
+  *out = s->base;
   return true;
 }
 
-// Applies a tier to the calling host thread: nice (when RLIMIT_NICE allows restoring
-// nice 0) and affinity intersected with the thread's baseline inherited mask (captured
-// once before its first QoS update, so transitioning background -> interactive restores
-// P-cores while never widening past the inherited cpuset). On a homogeneous host nothing
-// changes. Process-wide PRIO_DARWIN_BG clamps the effective tier to background (-1).
-inline void apply_tier(int8_t tier) {
+// Records a newly started thread's pre-QoS baseline mask before its first QoS update.
+inline void set_thread_baseline(const cpu_set_t& base) {
   const Info& t = info();
   if (!t.heterogeneous) return;
-  if (g_proc_bg.load(std::memory_order_relaxed)) tier = -1;
+  Hold h(g_sched_lock);
+  int tid = static_cast<int>(gettid());
+  ThreadSched* s = find_or_add_locked(tid, &base);
+  if (s) s->base = base;
+}
 
+inline void apply_effective_to(int tid, int8_t eff_tier, const cpu_set_t& base) {
+  const Info& t = info();
   if (t.can_restore_nice) {
-    int nv = nice_for_tier(tier);
+    int nv = nice_for_tier(eff_tier);
     if (nv < t.min_nice) nv = t.min_nice;
-    setpriority(PRIO_PROCESS, 0, nv);
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nv);
   }
-
-  cpu_set_t base;
-  if (!baseline_mask(&base)) return;
   const cpu_set_t* want = &t.all_mask;
-  if (tier <= -1 && t.e_cpus >= 2)
+  if (eff_tier <= -1 && t.e_cpus >= 2)
     want = &t.e_mask;  // background/maintenance on efficiency cores
-  else if (tier >= 3 && t.p_cpus >= 4)
+  else if (eff_tier >= 3 && t.p_cpus >= 4)
     want = &t.p_mask;  // interactive work off LITTLE cores when enough P-cores exist
   cpu_set_t eff;
   CPU_AND(&eff, want, &base);
   if (CPU_COUNT(&eff) == 0) eff = base;
-  sched_setaffinity(0, sizeof eff, &eff);
+  sched_setaffinity(tid, sizeof eff, &eff);
 }
 
-// Updates process-wide backgrounding (PRIO_DARWIN_PROCESS): records the policy so future
-// worker assignments also honor it, and updates existing host threads of this process.
+// Records the calling thread's requested tier and applies the effective tier (clamped
+// to background while process-wide PRIO_DARWIN_BG is active) against that thread's own
+// pre-QoS baseline affinity mask. On a homogeneous host nothing changes.
+inline void apply_tier(int8_t tier) {
+  const Info& t = info();
+  if (!t.heterogeneous) return;
+  const int tid = static_cast<int>(gettid());
+  cpu_set_t base{};
+  bool ok = false;
+  {
+    Hold h(g_sched_lock);
+    if (ThreadSched* s = find_or_add_locked(tid)) {
+      s->req_tier = tier;
+      base = s->base;
+      ok = true;
+    }
+  }
+  if (!ok) return;
+  const int8_t eff_tier = g_proc_bg.load(std::memory_order_relaxed) ? -1 : tier;
+  apply_effective_to(tid, eff_tier, base);
+}
+
+// Updates process-wide backgrounding (PRIO_DARWIN_PROCESS, bsd/sys/resource.h):
+// preserves each peer thread's own baseline mask (captured before any narrowing) and
+// requested tier, clamping all threads to background while active and restoring each
+// thread's own requested tier when cleared.
 inline void set_process_background(bool bg) {
   g_proc_bg.store(bg, std::memory_order_relaxed);
   const Info& t = info();
   if (!t.heterogeneous) return;
-  const int8_t tier = bg ? -1 : 1;
   DIR* d = opendir("/proc/self/task");
   if (!d) {
-    apply_tier(tier);
+    const int tid = static_cast<int>(gettid());
+    cpu_set_t base{};
+    int8_t req = 1;
+    {
+      Hold h(g_sched_lock);
+      if (ThreadSched* s = find_or_add_locked(tid)) {
+        base = s->base;
+        req = s->req_tier;
+      } else {
+        return;
+      }
+    }
+    apply_effective_to(tid, bg ? -1 : req, base);
     return;
   }
-  const int self_tid = static_cast<int>(gettid());
-  cpu_set_t proc_base;
-  const bool have_base = baseline_mask(&proc_base);
   while (dirent* e = readdir(d)) {
     if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
     int tid = static_cast<int>(strtol(e->d_name, nullptr, 10));
-    if (tid == self_tid) {
-      apply_tier(tier);
-      continue;
+    cpu_set_t base{};
+    int8_t req = 1;
+    bool ok = false;
+    {
+      Hold h(g_sched_lock);
+      if (ThreadSched* s = find_or_add_locked(tid)) {
+        base = s->base;
+        req = s->req_tier;
+        ok = true;
+      }
     }
-    if (t.can_restore_nice) {
-      int nv = nice_for_tier(tier);
-      if (nv < t.min_nice) nv = t.min_nice;
-      setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nv);
-    }
-    if (have_base) {
-      const cpu_set_t* want = (bg && t.e_cpus >= 2) ? &t.e_mask : &t.all_mask;
-      cpu_set_t eff;
-      CPU_AND(&eff, want, &proc_base);
-      if (CPU_COUNT(&eff) == 0) eff = proc_base;
-      sched_setaffinity(tid, sizeof eff, &eff);
-    }
+    if (ok) apply_effective_to(tid, bg ? -1 : req, base);
   }
   closedir(d);
 }
 
 inline void apply_qos(uint32_t qos, int8_t* last_tier = nullptr) {
-  int8_t tier = g_proc_bg.load(std::memory_order_relaxed) ? -1 : tier_for_qos(qos);
+  const int8_t req_tier = tier_for_qos(qos);
+  const int8_t eff_tier = g_proc_bg.load(std::memory_order_relaxed) ? -1 : req_tier;
   if (last_tier) {
-    if (*last_tier == tier) return;
-    *last_tier = tier;
+    if (*last_tier == eff_tier) {
+      // Still keep the thread's requested tier up to date while process-bg is active
+      // so clearing process-bg restores the current request's QoS.
+      if (info().heterogeneous && g_proc_bg.load(std::memory_order_relaxed)) {
+        Hold h(g_sched_lock);
+        if (ThreadSched* s = find_or_add_locked(static_cast<int>(gettid()))) s->req_tier = req_tier;
+      }
+      return;
+    }
+    *last_tier = eff_tier;
   }
-  apply_tier(tier);
+  apply_tier(req_tier);
 }
 
 inline uint32_t qos_from_pthread_priority(uint64_t pp) {
