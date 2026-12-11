@@ -173,4 +173,9 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <string name="phone_display">Display · applies on the next iPhone boot</string>
+    <string name="phone_zoom">Interface size</string>
+    <string name="phone_quality">Rendering quality</string>
+    <string name="phone_points">%1$d pt wide · fewer points enlarge the interface</string>
+    <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is 390 pt at 3×.</string>
 </resources>
