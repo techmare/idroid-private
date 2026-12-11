@@ -471,6 +471,23 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   if (domain != AF_INET && domain != AF_INET6) {
+    // A local socket is a host socket: its type is the one it was made with, and a
+    // connect's error waits there for SO_ERROR to read it. As XNU (sooptcopyout), the
+    // answer is at most the int asked for, and the length says how much was written.
+    if (get && level == 0xffff && (opt == 0x1008 || opt == 0x1007)) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      socklen_t n = std::min(*len, static_cast<socklen_t>(sizeof(int)));
+      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+      int value = 0;
+      socklen_t value_len = sizeof value;
+      if (getsockopt(fd, SOL_SOCKET, opt == 0x1008 ? SO_TYPE : SO_ERROR, &value, &value_len) < 0)
+        return Sys::fail(d::err(errno));
+      if (value && opt == 0x1007) value = d::err(value);
+      if (n) memcpy(gp<void>(a[3]), &value, n);
+      *len = n;
+      return Sys::ok();
+    }
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
