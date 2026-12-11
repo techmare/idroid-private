@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "exc.h"
 #include "gpu.h"
 #include "iosurface.h"
 #include "lock.h"
@@ -161,6 +162,7 @@ struct Task {
   uint32_t task_port;           // port id of its task port
   uint32_t special[16];         // special ports (port ids, a send right each)
   uint32_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS
+  exc::Actions exc_actions;     // exception ports (kernel/exc.h)
   uint32_t name_next;
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
@@ -181,6 +183,7 @@ struct Ipc {
   uint32_t task_hi;             // one past highest task slot ever allocated
   uint32_t host_port, host_priv_port, clock_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
+  exc::Actions host_exc_actions;  // the host's exception ports (kernel/exc.h)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -1600,6 +1603,12 @@ int task_create_for_spawn(int32_t pid, int parent) {
       g->ports[id].srights++;
     }
   }
+  // Exception ports too, as XNU's task_create inherits them: a send right each.
+  for (int i = 1; i < exc::kTypes; ++i) {
+    uint32_t id = g->tasks[parent].exc_actions.a[i].port;
+    g->tasks[t].exc_actions.a[i] = g->tasks[parent].exc_actions.a[i];
+    if (id && id != kDead && g->ports[id].alive) g->ports[id].srights++;
+  }
   return t;
 }
 
@@ -1660,6 +1669,7 @@ void task_destroy(int t) {
   }
   for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
   for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
+  for (int i = 1; i < exc::kTypes; ++i) drop_send(tk.exc_actions.a[i].port);
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
     owner_unlink(id);
@@ -1742,6 +1752,81 @@ int host_special_set(int which, uint32_t name) {
   }
   drop_send(g->host_special[which]);
   g->host_special[which] = id;
+  return 0;
+}
+
+namespace {
+// The exception actions of a task (t >= 0) or of the host (t < 0).
+exc::Actions* exception_actions(int t) {
+  if (t < 0) return &g->host_exc_actions;
+  if (t >= kMaxTasks || !g->tasks[t].used) return nullptr;
+  return &g->tasks[t].exc_actions;
+}
+}  // namespace
+
+int exception_set(int t, uint32_t mask, uint32_t name, int32_t behavior, int32_t flavor) {
+  IpcHold h;
+  exc::Actions* act = exception_actions(t);
+  if (!act) return 4;
+  uint32_t id = 0;
+  if (name && name != kDead) {
+    Entry* e = entry(name);
+    if (!e || (!e->send_urefs && !e->recv)) return 17;
+    id = e->port;
+  }
+  uint32_t old[exc::kTypes], nold = 0;
+  int kr = act->set(mask, id, behavior, flavor, old, &nold);
+  if (kr) return kr;
+  // One send right per exception type, as XNU keeps them.
+  if (id) g->ports[id].srights += __builtin_popcount(mask);
+  for (uint32_t i = 0; i < nold; ++i) drop_send(old[i]);
+  return 0;
+}
+
+int exception_get(int t, uint32_t mask, uint32_t* masks, uint32_t* names, int32_t* behaviors,
+                  int32_t* flavors, uint32_t* count) {
+  IpcHold h;
+  exc::Actions* act = exception_actions(t);
+  if (!act) return 4;
+  uint32_t ids[exc::kTypes];
+  int kr = act->get(mask, masks, ids, behaviors, flavors, count);
+  if (kr) return kr;
+  for (uint32_t i = 0; i < *count; ++i) {
+    uint32_t id = ids[i];
+    if (id && id != kDead && g->ports[id].alive) {
+      g->ports[id].srights++;
+      names[i] = insert(id, R_SEND);
+    } else {
+      names[i] = id ? kDead : 0;
+    }
+  }
+  return 0;
+}
+
+int exception_swap(int t, uint32_t mask, uint32_t name, int32_t behavior, int32_t flavor,
+                   uint32_t* masks, uint32_t* names, int32_t* behaviors, int32_t* flavors,
+                   uint32_t* count) {
+  IpcHold h;
+  exc::Actions* act = exception_actions(t);
+  if (!act) return 4;
+  uint32_t id = 0;
+  if (name && name != kDead) {
+    Entry* e = entry(name);
+    if (!e || (!e->send_urefs && !e->recv)) return 17;
+    id = e->port;
+  }
+  uint32_t ids[exc::kTypes];
+  int kr = act->get(mask, masks, ids, behaviors, flavors, count);
+  if (kr) return kr;
+  // The old entries' stored send rights become the reply's names: nothing to drop.
+  for (uint32_t i = 0; i < *count; ++i) {
+    uint32_t oid = ids[i];
+    names[i] = oid && oid != kDead && g->ports[oid].alive ? insert(oid, R_SEND) : (oid ? kDead : 0);
+  }
+  uint32_t old[exc::kTypes], nold = 0;
+  kr = act->set(mask, id, behavior, flavor, old, &nold);
+  if (kr) return kr;
+  if (id) g->ports[id].srights += __builtin_popcount(mask);
   return 0;
 }
 

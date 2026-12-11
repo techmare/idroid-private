@@ -12,6 +12,7 @@
 #include <cstring>
 #include <vector>
 
+#include "exc.h"
 #include "log.h"
 #include "vm.h"
 #include "threads.h"
@@ -455,7 +456,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_exception_ports:
-    case gen::MIG_task_get_exception_ports_from_user:
+    case gen::MIG_task_get_exception_ports_from_user: {
+      // exception_mask -> masks, old_handlers, old_behaviors, old_flavors: the entries
+      // of the requested types, types sharing an action folded into one (ipc_tt.c).
+      int t = rq.id == gen::MIG_host_get_exception_ports ? -1 : static_cast<int>(rq.kobj_data);
+      uint32_t masks[exc::kTypes] = {}, names[32] = {}, disp[32];
+      int32_t behaviors[exc::kTypes] = {}, flavors[exc::kTypes] = {};
+      uint32_t count = exc::kTypes;
+      int kr = ipc::exception_get(t, arg<uint32_t>(rq, 0), masks, names, behaviors, flavors, &count);
+      if (kr) { n = r.simple(kr); return 0; }
+      for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t payload[1 + 3 * exc::kTypes] = {count};
+      memcpy(payload + 1, masks, 4 * count);
+      memcpy(payload + 1 + count, behaviors, 4 * count);
+      memcpy(payload + 1 + 2 * count, flavors, 4 * count);
+      n = r.ports(names, disp, 32, payload, 4 * (1 + 3 * count));
+      return 0;
+    }
     case gen::MIG_thread_get_exception_ports_from_user: {
       // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
       // share that count and take no space).
@@ -471,10 +488,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     case gen::MIG_host_set_exception_ports:
     case gen::MIG_task_set_exception_ports:
+      // (exception_mask, new_port descriptor, behavior, new_flavor)
+      n = r.simple(ipc::exception_set(rq.id == gen::MIG_host_set_exception_ports ? -1
+                                         : static_cast<int>(rq.kobj_data),
+                                     arg<uint32_t>(rq, 0), rq.nports ? rq.ports[0] : 0,
+                                     arg<int32_t>(rq, 4), arg<int32_t>(rq, 8)));
+      return 0;
     case gen::MIG_thread_set_exception_ports:
       // Exceptions become signals here (no exception messages are sent): accepted.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_host_swap_exception_ports:
+    case gen::MIG_task_swap_exception_ports: {
+      // (exception_mask, new_port descriptor, behavior, new_flavor) -> the old entries.
+      int t = rq.id == gen::MIG_host_swap_exception_ports ? -1 : static_cast<int>(rq.kobj_data);
+      uint32_t masks[exc::kTypes] = {}, names[32] = {}, disp[32];
+      int32_t behaviors[exc::kTypes] = {}, flavors[exc::kTypes] = {};
+      uint32_t count = exc::kTypes;
+      int kr = ipc::exception_swap(t, arg<uint32_t>(rq, 0), rq.nports ? rq.ports[0] : 0,
+                                   arg<int32_t>(rq, 4), arg<int32_t>(rq, 8), masks, names,
+                                   behaviors, flavors, &count);
+      if (kr) { n = r.simple(kr); return 0; }
+      for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t payload[1 + 3 * exc::kTypes] = {count};
+      memcpy(payload + 1, masks, 4 * count);
+      memcpy(payload + 1 + count, behaviors, 4 * count);
+      memcpy(payload + 1 + 2 * count, flavors, 4 * count);
+      n = r.ports(names, disp, 32, payload, 4 * (1 + 3 * count));
+      return 0;
+    }
+    case gen::MIG_thread_swap_exception_ports: {
+      uint32_t names[32] = {}, disp[32];
+      for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t zero = 0;
+      n = r.ports(names, disp, 32, &zero, 4);
+      return 0;
+    }
     case gen::MIG_mach_ports_register:  // _kernelrpc_mach_ports_register3: three ports
       for (uint32_t k = 0; k < 3 && k < rq.nports; ++k)
         ipc::registered_set(static_cast<int>(rq.kobj_data), static_cast<int>(k), rq.ports[k]);

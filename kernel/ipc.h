@@ -40,6 +40,15 @@ int special_port_set(int task, int which, uint32_t name);
 // Host special ports (HOST_PORT 1, HOST_PRIV_PORT 2, others set by launchd).
 int host_special_get(int which, uint32_t* name);
 int host_special_set(int which, uint32_t name);
+// Mach exception actions (kernel/exc.h): set stores the handler of the types in mask;
+// get and swap fill masks, names (send rights in this task's space), behaviors and
+// flavors with *count entries (in: the caller's room). t < 0: the host, else a task.
+int exception_set(int t, uint32_t mask, uint32_t name, int32_t behavior, int32_t flavor);
+int exception_get(int t, uint32_t mask, uint32_t* masks, uint32_t* names, int32_t* behaviors,
+                  int32_t* flavors, uint32_t* count);
+int exception_swap(int t, uint32_t mask, uint32_t name, int32_t behavior, int32_t flavor,
+                   uint32_t* masks, uint32_t* names, int32_t* behaviors, int32_t* flavors,
+                   uint32_t* count);
 // Registered ports (mach_ports_register/lookup, posix_spawn PSPA_REGISTERED_PORTS).
 int registered_get(int task, int which, uint32_t* name);
 int registered_set(int task, int which, uint32_t name);
