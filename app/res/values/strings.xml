@@ -173,4 +173,7 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <string name="running_channel">iOS running</string>
+    <string name="running_title">iOS is running</string>
+    <string name="running_text">Kept running in the background, so its notifications, timers and music go on.</string>
 </resources>

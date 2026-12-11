@@ -304,6 +304,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        BackgroundService.start(this);  // iOS keeps running while the app is elsewhere
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         final AudioLink startSound = new AudioLink();

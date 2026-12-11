@@ -58,6 +58,10 @@
             android:authorities="dev.idroid.panel.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
+        <service
+            android:name=".BackgroundService"
+            android:exported="false" />
         <service
             android:name=".DownloadService"
             android:exported="false"

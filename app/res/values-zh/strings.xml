@@ -170,4 +170,7 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <string name="running_channel">iOS 运行中</string>
+    <string name="running_title">iOS 正在运行</string>
+    <string name="running_text">在后台保持运行，以便通知、计时器和音乐继续工作。</string>
 </resources>
