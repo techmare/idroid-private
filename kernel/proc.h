@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include "trap.h"
+#include "wait_status.h"
 
 namespace idroid::proc {
 
@@ -99,8 +100,5 @@ bool info_of_pid(int32_t pid, Info* out);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
-
-int darwin_signal_to_linux(int sig);
-int linux_signal_to_darwin(int sig);
 
 }  // namespace idroid::proc

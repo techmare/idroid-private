@@ -32,6 +32,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+#include "wait_status.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -176,31 +177,7 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
   return r;
 }
 
-const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
-    {7, 0} /*SIGEMT*/, {10, SIGBUS}, {12, SIGSYS}, {16, SIGURG}, {17, SIGSTOP}, {18, SIGTSTP},
-    {19, SIGCONT}, {20, SIGCHLD}, {23, SIGIO}, {29, 0} /*SIGINFO*/, {30, SIGUSR1}, {31, SIGUSR2},
-    {21, SIGTTIN}, {22, SIGTTOU}, {24, SIGXCPU}, {25, SIGXFSZ}, {26, SIGVTALRM}, {27, SIGPROF},
-    {28, SIGWINCH}};
-
-int wait_status_to_darwin(int st) {
-  if (WIFSIGNALED(st)) return (st & ~0x7f) | (linux_signal_to_darwin(WTERMSIG(st)) & 0x7f);
-  if (WIFSTOPPED(st)) return (linux_signal_to_darwin(WSTOPSIG(st)) << 8) | 0x7f;
-  return st;
-}
-
 }  // namespace
-
-int darwin_signal_to_linux(int sig) {
-  for (auto& m : kSigMap)
-    if (m[0] == sig) return m[1];
-  return sig;
-}
-
-int linux_signal_to_darwin(int sig) {
-  for (auto& m : kSigMap)
-    if (m[1] == sig && m[1]) return m[0];
-  return sig;
-}
 
 namespace {
 const char* const kSlotNames[8] = {"personas", "fileports"};
@@ -792,7 +769,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (!p || p->ppid != self().pid) return trap::Sys::fail(d::ECHILD_);
     hpid = p->host_pid;
   }
-  int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
+  int options = wait_options_to_host(static_cast<int>(a[2]));
   int st = 0;
   pid_t r;
   do {
