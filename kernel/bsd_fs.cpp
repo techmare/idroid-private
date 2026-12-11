@@ -30,6 +30,7 @@
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
+#include "sem.h"
 #include "shm.h"
 #include "gen/trap_names.inc"
 
@@ -1112,21 +1113,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }
       auto* w = static_cast<std::atomic<uint32_t>*>(m);
       if (n == B_sem_post) {
-        w->fetch_add(1);
-        shm::wake_all(w);
+        sem::post(w);
         *out = Sys::ok();
+      } else if (n == B_sem_trywait) {
+        int e = sem::trywait(w);
+        *out = e ? Sys::fail(e) : Sys::ok();
       } else {
-        while (true) {
-          uint32_t v = w->load();
-          if (v > 0) {
-            if (w->compare_exchange_weak(v, v - 1)) { *out = Sys::ok(); break; }
-          } else if (n == B_sem_trywait) {
-            *out = Sys::fail(d::EAGAIN_);
-            break;
-          } else {
-            shm::wait(w, 0, -1);
-          }
-        }
+        sem::wait(w);
+        *out = Sys::ok();
       }
       munmap(m, 4096);
       return true;
