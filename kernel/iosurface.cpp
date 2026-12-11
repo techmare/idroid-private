@@ -124,14 +124,24 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
                  uint64_t& stride, uint64_t& size) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
-  if (!stride) {
-    uint64_t row_bytes;
-    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
-  }
+  uint64_t row_bytes;
+  if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
+  const bool given = stride != 0;
+  if (!given) stride = align(row_bytes, 64);
   uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
   if (!size) size = extent;
+  if (extent > size && !given) {
+    // The creator sized the surface itself, with a row stride tighter than the 64-byte
+    // default: cameracaptured asks for a 360-wide A008 of 360 bytes and a 514-wide RGBA of
+    // 0x105028, where the default wants 384 and 0x109200. A stride that still holds a row
+    // and fits what it asked for is the one it means; the default loses the surface, and
+    // the camera's preview with it.
+    const uint64_t tighter = size / rows;
+    if (tighter < row_bytes) return false;
+    stride = tighter;
+    extent = rows * stride;
+  }
   return extent <= size;
 }
 
