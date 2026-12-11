@@ -66,6 +66,7 @@ public final class DownloadService extends Service {
             return START_NOT_STICKY;
         }
         startForeground(NOTIFICATION, notification());
+        if (BackupActivity.busy) { stopSelf(); return START_NOT_STICKY; }
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;

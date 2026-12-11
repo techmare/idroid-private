@@ -69,7 +69,9 @@ final class Installer {
         ClipData clip = intent.getClipData();
         for (int i = 0; i < clip.getItemCount(); i++) {
             Uri u = clip.getItemAt(i).getUri();
-            if (u != null) worker.execute(() -> install(app, home, u));
+            if (u != null) worker.execute(() -> {
+                synchronized (Volumes.TRANSFER) { install(app, home, u); }
+            });
         }
     }
 
@@ -80,6 +82,9 @@ final class Installer {
         String entry = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date());
         File part = new File(inbox, entry + ".part");
         try {
+            // An interrupted switch can leave private/var between two renames.
+            // Recover first so mkdirs never creates a third, empty volume.
+            Volumes.recover(home);
             if (!inbox.isDirectory() && !inbox.mkdirs()) throw new IOException("cannot make " + inbox);
             long size = size(c, uri), free = new StatFs(inbox.getPath()).getAvailableBytes();
             if (size > 0 && size * 2 > free) {  // the app unpacked is about as big again

@@ -137,6 +137,9 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        if (Device.current(this) == Device.PHONE)
+            row(g, getString(R.string.backup_title), getString(R.string.backup_detail), v ->
+                    startActivity(new android.content.Intent(this, BackupActivity.class)));
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
@@ -167,8 +170,9 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        if (DownloadService.running() || BackupActivity.busy) {
+            android.widget.Toast.makeText(this, BackupActivity.busy ? R.string.backup_busy
+                    : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         new android.app.AlertDialog.Builder(this)

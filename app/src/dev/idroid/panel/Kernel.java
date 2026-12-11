@@ -48,6 +48,8 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        try { Volumes.recover(home(c)); }
+        catch (IOException e) { Log.e(TAG, "Data volume unavailable", e); return State.FAILED; }
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
         synchronized (bootLock) {
@@ -210,6 +212,29 @@ final class Kernel {
         while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
         Device.select(c, d);
+    }
+
+    static synchronized void offline(Context c) throws IOException {
+        synchronized (bootLock) { ++generation; }
+        switchTo(c, Device.PHONE);
+        if (panelAnswers()) throw new IOException("iOS is still running");
+        for (int i = 0; i < 30; ++i) {
+            File[] all = new File("/proc").listFiles();
+            if (all == null) throw new IOException("Cannot check iOS processes");
+            boolean alive = false;
+            for (File f : all) {
+                try {
+                    if (Os.stat(f.getPath()).st_uid == android.os.Process.myUid()
+                            && Os.readlink(f + "/exe").endsWith("/libikernel.so")) {
+                        alive = true;
+                        break;
+                    }
+                } catch (ErrnoException ignored) { }
+            }
+            if (!alive) return;
+            android.os.SystemClock.sleep(100);
+        }
+        throw new IOException("iOS processes are still running");
     }
 
     /** Powers the phone off: ends every guest process. */

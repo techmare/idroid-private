@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="backup_title">备份与数据环境</string>
+    <string name="backup_detail">备份应用及用户数据、恢复或切换环境</string>
+    <string name="backup_info">固件 %1$s · 可用 %2$s\n卸载前请将完整备份保存到应用以外的目录，首次设置时可直接恢复。完整备份仅含固件和当前环境。其他环境请分别备份数据，恢复时需同版固件。请保管好密码，仅恢复自己可信的文件。</string>
+    <string name="backup_active">当前环境 · %s</string>
+    <string name="backup_data">备份应用和用户数据</string>
+    <string name="backup_full">完整备份（含固件）</string>
+    <string name="restore_full">从完整备份恢复系统</string>
+    <string name="restore_data">恢复数据到新环境</string>
+    <string name="backup_clone">复制当前数据环境</string>
+    <string name="backup_switch">切换到 %s</string>
+    <string name="backup_name">新名称（1–32 个汉字、字母、数字、_ 或 -，不可重复）</string>
+    <string name="backup_password">备份密码（8–256 位）</string>
+    <string name="backup_repeat">再次输入相同密码</string>
+    <string name="backup_confirm">请先保存工作。操作会停止 iOS，请保持此页面打开。复制环境会保留当前应用数据和账号。</string>
+    <string name="backup_wait">处理中，请保持此页面打开…</string>
+    <string name="backup_done">操作完成。可在列表中切换环境，或重新打开 iOS。</string>
+    <string name="backup_error">操作失败，请勿使用未完成的备份。\n%s</string>
+    <string name="backup_open">打开 iDroid</string>
+    <string name="backup_busy">请先完成当前操作，再重新打开 iPhone 的设置。</string>
+</resources>
