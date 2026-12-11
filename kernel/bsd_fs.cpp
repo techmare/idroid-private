@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bsd_fd.h"
 #include "darwin.h"
 #include "log.h"
 #include "memobj.h"
@@ -985,11 +986,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
-    case B_pathconf: case B_fpathconf: {
-      // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
-      static const int64_t kVals[] = {0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64};
-      int64_t name = static_cast<int64_t>(a[1]);
-      *out = Sys::ok(name >= 0 && name < 14 ? static_cast<uint64_t>(kVals[name]) : 0);
+    case B_pathconf: {
+      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      int64_t v;
+      int r = bsd_fd::pathconf_vnode(static_cast<int>(a[1]), &v);
+      *out = r ? Sys::fail(r) : Sys::ok(static_cast<uint64_t>(v));
+      return true;
+    }
+    case B_fpathconf: {
+      int64_t v;
+      int r = bsd_fd::fpathconf_answer(static_cast<int>(a[0]), static_cast<int>(a[1]), &v);
+      *out = r ? Sys::fail(r) : Sys::ok(static_cast<uint64_t>(v));
       return true;
     }
     case B_getattrlist: case B_getattrlistat: case B_fgetattrlist: {
