@@ -2,6 +2,7 @@
 
 // clonefile of a file and of a directory tree (how the system apps are installed), and
 // the extended stat.
+#include <errno.h>
 #include <fcntl.h>
 #include <removefile.h>
 #include <stdio.h>
@@ -46,6 +47,27 @@ int main(void) {
   rs = stat("/tmp/clone-test/copy", &b);
   printf("by descriptor: %d; size %lld\n", r, (long long)b.st_size);
   bad += r || rs || b.st_size != a.st_size;
+  close(fd);
+
+  // WebKit removes unreferenced blobs on the next launch. The record must
+  // still supply the body when Android denied the hard link.
+  const char* blob = "/tmp/clone-test/NetworkCache/Blobs/hash";
+  const char* record = "/tmp/clone-test/NetworkCache/Records/key-blob";
+  mkdir("/tmp/clone-test/NetworkCache", 0700);
+  mkdir("/tmp/clone-test/NetworkCache/Blobs", 0700);
+  mkdir("/tmp/clone-test/NetworkCache/Records", 0700);
+  bad += rename("/tmp/clone-test/copy", blob) != 0;
+  // A normal hard link may be denied, but must never silently become a copy.
+  if (link(blob, "/tmp/clone-test/other") == 0) {
+    bad += stat(blob, &a) || stat("/tmp/clone-test/other", &b) || a.st_ino != b.st_ino;
+    unlink("/tmp/clone-test/other");
+  }
+  bad += link(blob, record) != 0;
+  bad += linkat(AT_FDCWD, blob, AT_FDCWD, record, 0) == 0 || errno != EEXIST;
+  bad += unlink(blob) != 0;
+  fd = open(record, O_RDONLY);
+  static char body[sizeof data];
+  bad += read(fd, body, sizeof body) != sizeof body || memcmp(body, data, sizeof body);
   close(fd);
 
   printf(bad ? "FAILED\n" : "done\n");
