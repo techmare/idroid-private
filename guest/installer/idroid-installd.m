@@ -31,6 +31,7 @@
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
+- (BOOL)openApplicationWithBundleID:(NSString *)identifier;
 - (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)system internal:(BOOL)internal user:(BOOL)user;
 - (BOOL)applicationIsInstalled:(NSString*)bundleID;
 @end
@@ -196,7 +197,16 @@ int main(void) {
       scan();
       char buf[64];
       if (fd < 0) sleep(10);
-      else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) return 1;  // launchd starts it again
+      else {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
+        // An explicit request can only open our own app. Text never travels via the IPA inbox.
+        if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
+          LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+          if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
+            [ws openApplicationWithBundleID:@"dev.idroid.clip"];
+        }
+      }
     }
   }
 }
