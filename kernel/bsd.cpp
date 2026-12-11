@@ -1615,10 +1615,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials; none set
-      if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
-      if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
-      return Sys::fail(d::ESRCH_);
+      // gettid(uid*, gid*): the real ids of the identity the calling thread assumed (settid).
+      // A thread that assumed none has none to give: ESRCH, and neither pointer is written, as
+      // XNU's gettid (bsd/kern/kern_prot.c). Otherwise each id is copied out. An address that
+      // is not the guest's is EFAULT here, on purpose: XNU's suword fails with -1, which its
+      // arm64 dispatch takes as ERESTART and runs the call again, so the caller never gets
+      // past it; EFAULT lets it go on.
+      if (!proc::assumed_identity()) return Sys::fail(d::ESRCH_);
+      const proc::Cred& cr = proc::cred();
+      if (!copy_out(a[0], &cr.ruid, sizeof cr.ruid) || !copy_out(a[1], &cr.rgid, sizeof cr.rgid))
+        return Sys::fail(d::EFAULT_);
+      return Sys::ok();
     }
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
