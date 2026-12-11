@@ -7,13 +7,16 @@
 #include <net/if.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -481,22 +484,38 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  const int darwin_level = level, darwin_opt = opt;
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
   bool is_timeval = false;
-  if (level == 0xffff) {
+  bool linger_ticks = false;  // SO_LINGER: Darwin counts the linger time in ticks (1/100 s)
+  int queue_ioctl = 0;        // SO_NREAD / SO_NWRITE: answered from FIONREAD / SIOCOUTQ
+  // Darwin options with no Linux counterpart that only tune or label the connection
+  // (traffic class, interface binding, connection timeouts, ECN, Fast Open): set succeeds,
+  // get reads 0. Failing them makes some clients give up on the socket.
+  bool advisory = false;
+  bool known = true;  // cleared by the cases below that name no option this file knows
+  if (out_if) {
+  } else if (level == 0xffff) {
     level = SOL_SOCKET;
     switch (opt) {
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
+      case 0x10: opt = SO_DONTROUTE; break;
       case 0x20: opt = SO_BROADCAST; break;
+      case 0x80: opt = SO_LINGER; linger_ticks = true; break;
+      case 0x100: opt = SO_OOBINLINE; break;
       case 0x200: opt = SO_REUSEPORT; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
+      case 0x1004: opt = SO_RCVLOWAT; break;
       case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020: if (!get) return Sys::fail(d::ENOPROTOOPT_); queue_ioctl = FIONREAD; break;
+      case 0x1024: if (!get) return Sys::fail(d::ENOPROTOOPT_); queue_ioctl = TIOCOUTQ; break;
+      case 0x1080: opt = SO_LINGER; break;  // SO_LINGER_SEC
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
@@ -508,16 +527,82 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();
         policy = true;
         break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      case 0x2:      // SO_ACCEPTCONN
+        opt = SO_ACCEPTCONN;
+        break;
+      case 0x400: case 0x800: case 0x1003: case 0x1023: case 0x1086: case 0x1087: case 0x1116:
+        // SO_TIMESTAMP(_MONOTONIC), SO_SNDLOWAT, SO_NOADDRERR, SO_(RECV_)TRAFFIC_CLASS,
+        // SO_NET_SERVICE_TYPE
+        advisory = true;
+        break;
+      default: known = false; break;
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
-  } else if (!out_if) {
-    return Sys::fail(d::ENOPROTOOPT_);
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 25: case 28: advisory = true; break;  // IP_BOUND_IF (one interface), IP_DONTFRAG
+      default: known = false; break;
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;  // TCP_KEEPALIVE: idle seconds before probes
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x201: opt = TCP_NOTSENT_LOWAT; break;
+      // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_RXT_FINDROP,
+      // TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN
+      case 4: case 8: case 0x20: case 0x80: case 0x100: case 0x103: case 0x104: case 0x105:
+        advisory = true;
+        break;
+      default: known = false; break;
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 27: opt = IPV6_V6ONLY; break;
+      case 36: opt = IPV6_TCLASS; break;
+      case 62: case 125: advisory = true; break;  // IPV6_DONTFRAG, IPV6_BOUND_IF
+      default: known = false; break;
+    }
+  } else {
+    known = false;
+  }
+  if (!known) {
+    // Unknown here: a set is taken as advisory (logged), a get is refused.
+    ILOG(kMissing, "%ssockopt fd %d level %#x option %#x: %s", get ? "get" : "set", fd, darwin_level,
+         darwin_opt, get ? "refused" : "ignored");
+    if (get) return Sys::fail(d::ENOPROTOOPT_);
+    return Sys::ok();
+  }
+  if (advisory) {
+    if (get) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      uint32_t n = std::min<uint32_t>(*len, 4096u);
+      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+      if (n) memset(gp<void>(a[3]), 0, n);
+      *len = std::min<socklen_t>(*len, sizeof(int));
+    }
+    return Sys::ok();
+  }
+  if (queue_ioctl) {
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(int) || !vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EINVAL_);
+    int value = 0;
+    if (ioctl(fd, queue_ioctl, &value) != 0) return Sys::fail(d::err(errno));
+    *gp<int>(a[3]) = value;
+    *len = sizeof(int);
+    return Sys::ok();
+  }
+  if (linger_ticks && !get && a[4] >= sizeof(linger) && vm::range_in_guest(a[3], sizeof(linger))) {
+    linger l;
+    memcpy(&l, gp<void>(a[3]), sizeof l);
+    if (l.l_linger > 0) l.l_linger = (l.l_linger + 99) / 100;
+    return host(setsockopt(fd, level, opt, &l, sizeof l));
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
@@ -584,8 +669,30 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  int e = errno;
   close(fd);
+  errno = e;
   return ok;
+}
+
+// Whether Network.framework's paths are satisfied. A route lookup that fails once (Android
+// moving the default network between Wi-Fi and mobile data, a netd rule update) would mark
+// every path unsatisfied, and Safari shows "not connected to the Internet" for a page it
+// was loading. A route seen in the last 15 seconds still counts; past that the network is
+// down.
+bool network_up() {
+  static std::atomic<int64_t> last_up{INT64_MIN / 2};
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t now = ts.tv_sec;
+  if (ipv4_route()) {
+    last_up.store(now, std::memory_order_relaxed);
+    return true;
+  }
+  int e = errno;
+  bool recent = now - last_up.load(std::memory_order_relaxed) < 15;
+  ILOG(kMissing, "necp: no IPv4 route (%s)%s", strerror(e), recent ? ", seen recently: still up" : "");
+  return recent;
 }
 
 Sys necp_action(const uint64_t* a) {
@@ -623,7 +730,7 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
+      bool up = network_up();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
@@ -944,6 +1051,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
       *out = socket_message(fd, a[1], message_flags(a[2]), n == B_recvmsg || n == B_recvmsg_nocancel);
       return true;
+    case B_recvmsg_x: case B_sendmsg_x: {
+      // Batches of datagrams (Network.framework's UDP: QUIC, DNS). struct msghdr_x is
+      // Darwin's msghdr and then size_t msg_datalen: one message at a time through
+      // socket_message, the ones after the first without waiting, as XNU does.
+      constexpr uint64_t kSize = 56;
+      bool receive = n == B_recvmsg_x;
+      uint64_t count = std::min<uint64_t>(a[2], 256);
+      if (!count || !vm::range_in_guest(a[1], count * kSize)) {
+        *out = Sys::fail(count ? d::EFAULT_ : d::EINVAL_);
+        return true;
+      }
+      int flags = message_flags(a[3]);
+      uint64_t done = 0;
+      for (; done < count; ++done) {
+        uint64_t m = a[1] + done * kSize;
+        Sys r = socket_message(fd, m, done ? flags | MSG_DONTWAIT : flags, receive);
+        if (r.err) {
+          if (!done) *out = r;
+          break;
+        }
+        *gp<uint64_t>(m + 48) = r.v0;
+      }
+      if (done) *out = Sys::ok(done);
+      return true;
+    }
     case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;

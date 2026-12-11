@@ -737,6 +737,14 @@ int apply(int kq, const Kev& c) {
       k.kev.data = c.data;
       timer_set(k);
     }
+    // A descriptor knote re-added (new fflags for EVFILT_SOCK, or added again after its
+    // last event) is watched again: one that delivered and was not re-armed, or whose
+    // EVFILT_SOCK interest had nothing left to watch, would otherwise never fire. Its
+    // registration is refreshed in place (epoll_arm does nothing for one in the set).
+    if (k.enabled && !k.active && !(c.flags & EV_DISABLE) &&
+        (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE ||
+         (c.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(c.ident)))))
+      epoll_arm(i);
   }
   if (c.filter == EVFILT_USER) {
     uint32_t ctrl = c.fflags & 0xc0000000u, ff = c.fflags & 0x00ffffffu;
@@ -774,6 +782,20 @@ bool wl_stale(const Kev& c) {
   return (cur & mask) != (c.ext[3] & mask);
 }
 
+// EVFILT_WRITE's data in XNU: the room left in the send buffer. Writers size their next
+// write by it (CFNetwork's socket streams, libdispatch's write sources), and 0 reads as a
+// full buffer although the descriptor is writable. Linux's SO_SNDBUF is twice what it
+// queues (the rest is bookkeeping); SIOCOUTQ is what is queued and not yet acknowledged.
+// One at least: epoll said there is room. Not a socket: 0, as before.
+int send_space(int fd) {
+  int buf = 0, queued = 0;
+  socklen_t len = sizeof buf;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, &len) != 0) return 0;
+  if (ioctl(fd, TIOCOUTQ, &queued) != 0) queued = 0;
+  int room = buf / 2 - queued;
+  return room > 0 ? room : 1;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -804,6 +826,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         socklen_t len = sizeof listening;
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
+      if (k.kev.filter == EVFILT_WRITE) avail = send_space(fd);
       out->data = avail;
       k.active = false;  // re-armed below; level-triggered through EPOLLONESHOT
       break;
