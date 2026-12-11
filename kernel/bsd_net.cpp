@@ -42,6 +42,8 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+// Darwin's IP_BOUND_IF: the interface a socket's traffic is bound to.
+constexpr int kIpBoundIf = 25;
 
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
 // unread peer buffer fills.
@@ -477,6 +479,24 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
       if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
       if (n) memset(gp<void>(a[3]), 0, n);
+    }
+    return Sys::ok();
+  }
+  // Darwin's IP_BOUND_IF scopes a socket to an interface index. The guest's sockets are the host's
+  // and the guest has one synthetic interface, so the index selects nothing a Linux socket could
+  // honour - but the call must be answered here, before the option dispatch stops on a Darwin
+  // option the host does not have: a resolver that binds its queries to the index never sends when
+  // the bind fails (mDNSResponder, #210: getaddrinfo waits 20 s and answers EAI_NONAME, and no
+  // query leaves the guest).
+  if (level == IPPROTO_IP && opt == kIpBoundIf) {
+    if (get) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
+      *gp<int>(a[3]) = 0;
+      *len = sizeof(int);
+      return Sys::ok();
     }
     return Sys::ok();
   }

@@ -271,6 +271,71 @@ namespace {
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
+// The guest's interfaces, as `getifaddrs()` asks for them: NET_RT_IFLIST's records (RTM_IFINFO with
+// the link address, then RTM_NEWADDR per address). The guest's sockets are the host's, so one
+// interface stands for the host's network, and its address is a LAN one the guest can reach; without
+// this list mDNSResponder reads "no interfaces" and answers every name NXDOMAIN (#210).
+Sys if_list(uint64_t oldp, uint64_t oldlenp) {
+  // The sizes the Darwin structures have on 64-bit (if_msghdr 112 with its if_data, sockaddr_dl
+  // 20) and the record numbers.
+  constexpr size_t kIfMsg = 112, kDl = 20;
+  constexpr int kRtmIfinfo = 14, kRtaIfp = 0x10;
+  constexpr int kIffUp = 0x1, kIffRunning = 0x40, kIffMulticast = 0x8000;
+  constexpr int kAfLink = 18, kIftEther = 6;
+  constexpr uint16_t kIndex = 4;               // en0's index in this guest
+  constexpr int kFlags = kIffUp | kIffRunning | kIffMulticast;
+  // The link record alone. An address record (RTM_NEWADDR) is what launchd's network state stops
+  // on - with the address and netmask, with the address alone, and with the netmask before the
+  // address - so it is left out until that is understood, and the list names the interface
+  // without an address.
+  const size_t need = kIfMsg + kDl;
+
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0;
+  if (oldp && !copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!oldp || cap < need) {
+    uint64_t l = need;
+    if (!copy_out(oldlenp, &l, sizeof l)) return Sys::fail(d::EFAULT_);
+    return oldp ? Sys::fail(d::ENOMEM_) : Sys::ok();
+  }
+  uint8_t buf[160] = {};
+  uint8_t* out = buf;
+  size_t at = 0;
+  auto put16 = [&](size_t off, uint16_t v) { memcpy(out + off, &v, 2); };
+  auto put32 = [&](size_t off, uint32_t v) { memcpy(out + off, &v, 4); };
+  // RTM_IFINFO: msglen, version, type, addrs, flags, index, then if_data (96 bytes).
+  memset(out, 0, kIfMsg);
+  put16(at + 0, static_cast<uint16_t>(kIfMsg + kDl));
+  out[at + 2] = 5;                             // RTM_VERSION, Darwin's
+  out[at + 3] = kRtmIfinfo;
+  put32(at + 4, kRtaIfp);
+  put32(at + 8, kFlags);
+  put16(at + 12, kIndex);
+  // if_data, as a real Ethernet interface has it: its first bytes are the interface's type, its
+  // link address length and its header length, which a reader of the list gives meaning to.
+  out[at + 16 + 0] = kIftEther;                // ifi_type
+  out[at + 16 + 3] = 6;                        // ifi_addrlen
+  out[at + 16 + 4] = 14;                       // ifi_hdrlen
+  put32(at + 16 + 8, 1500);                    // ifi_mtu
+  at += kIfMsg;
+  // the link address, which carries the name
+  memset(out + at, 0, kDl);
+  out[at + 0] = static_cast<uint8_t>(kDl);     // sdl_len
+  out[at + 1] = kAfLink;                       // sdl_family
+  put16(at + 2, kIndex);
+  out[at + 4] = kIftEther;
+  out[at + 5] = 3;                             // sdl_nlen
+  out[at + 6] = 6;                             // sdl_alen
+  memcpy(out + at + 8, "en0", 3);
+  const uint8_t mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  memcpy(out + at + 8 + 3, mac, 6);            // sdl_data: the name, then the link address
+  at += kDl;
+  if (!copy_out(oldp, buf, need)) return Sys::fail(d::EFAULT_);
+  uint64_t l = need;
+  if (!copy_out(oldlenp, &l, sizeof l)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   constexpr size_t kSize = 648;
@@ -370,6 +435,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     if (!dv.set) return Sys::fail(d::ENOENT_);
     return dyn_read(dv, a[2], a[3]);
   }
+  // getifaddrs()' route sysctl: CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0.
+  if (n == 6 && name[0] == 4 && name[1] == 17 && name[2] == 0 && name[3] == 0 && name[4] == 3 &&
+      name[5] == 0)
+    return if_list(a[2], a[3]);
   const Entry* e = by_oid(name, n);
   if (!e) {
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
