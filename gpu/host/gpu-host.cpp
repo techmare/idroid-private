@@ -42,6 +42,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -263,6 +265,184 @@ bool peer_gone(int fd) {
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
 
+// Android ADPF + heterogeneous big.LITTLE P-core placement for render/display threads.
+struct GpuPerf {
+  using MgrFn = void* (*)();
+  using CreateFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+  using CloseFn = void (*)(void*);
+  using SetThreadsFn = int (*)(void*, const int32_t*, size_t);
+  using ReportFn = int (*)(void*, int64_t);
+  // This revision uses the Android 13+ work-duration session API and omits the
+  // Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
+
+  bool has_p_cores = false;
+  int p_cpus = 0;
+  cpu_set_t p_mask{};
+  MgrFn get_mgr = nullptr;
+  CreateFn create_sess = nullptr;
+  CloseFn close_sess = nullptr;
+  SetThreadsFn set_threads = nullptr;
+  ReportFn report_work = nullptr;
+
+  void* session = nullptr;
+  std::mutex lock;
+  std::vector<int32_t> tracked_tids;
+  int32_t service_tid = 0;
+
+
+  static int64_t mono_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  void init() {
+    // Resolve ADPF symbols dynamically (Android 13+/14+/15+); harmless no-op on older Android.
+    get_mgr = reinterpret_cast<MgrFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_getManager"));
+    create_sess = reinterpret_cast<CreateFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_createSession"));
+    close_sess = reinterpret_cast<CloseFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession"));
+    set_threads = reinterpret_cast<SetThreadsFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads"));
+    report_work = reinterpret_cast<ReportFn>(dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration"));
+
+    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
+    struct Pol { long max_khz; cpu_set_t mask; int count; };
+    Pol pols[16]{};
+    int npol = 0;
+    long min_khz = 0, max_khz = 0;
+    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+      while (dirent* e = readdir(d)) {
+        if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
+        char path[256], buf[256];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        long khz = 0;
+        if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+        fclose(f);
+        if (khz <= 0) continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        CPU_ZERO(&pols[npol].mask);
+        pols[npol].max_khz = khz;
+        const char* p = buf;
+        while (*p) {
+          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+          if (!*p) break;
+          char* end = nullptr;
+          long a = strtol(p, &end, 10);
+          if (end == p) break;
+          p = end;
+          long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+          if (*p == '-' && end > p + 1) p = end;
+          for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
+              CPU_SET(static_cast<int>(c), &pols[npol].mask);
+              ++pols[npol].count;
+            }
+          }
+        }
+        if (pols[npol].count > 0) {
+          if (min_khz == 0 || khz < min_khz) min_khz = khz;
+          if (khz > max_khz) max_khz = khz;
+          ++npol;
+        }
+      }
+      closedir(d);
+    }
+    if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
+      CPU_ZERO(&p_mask);
+      for (int i = 0; i < npol; ++i) {
+        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+          if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+            CPU_SET(c, &p_mask);
+            ++p_cpus;
+          }
+        }
+      }
+      has_p_cores = (p_cpus >= 4);
+    }
+  }
+
+  void boost_tid(int32_t tid, int nice_val, bool pin_p) {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
+    if (pin_p && has_p_cores) sched_setaffinity(tid, sizeof p_mask, &p_mask);
+  }
+
+  void scan_and_register() {
+    std::lock_guard<std::mutex> hold(lock);
+    std::vector<int32_t> tids;
+    if (service_tid > 0) tids.push_back(service_tid);
+    if (DIR* d = opendir("/proc/self/task")) {
+      while (dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        int32_t tid = static_cast<int32_t>(atoi(e->d_name));
+        char path[96], comm[64] = {};
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, comm, sizeof comm - 1);
+        close(fd);
+        if (n <= 0) continue;
+        // Only boost actual display/submit/completion threads. Never match "reims-vgpu.grap":
+        // Linux truncates /proc/self/task/*/comm to 15 bytes, so the background shader
+        // compile pool ("reims-vgpu.graphics-compile-0..3") shares that prefix and must
+        // stay out of render scheduling and the ADPF session.
+        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+            strncmp(comm, "m2v-complete", 12) == 0) {
+          boost_tid(tid, -8, true);
+          tids.push_back(tid);
+        }
+      }
+      closedir(d);
+    }
+    std::sort(tids.begin(), tids.end());
+    tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+    if (tids.empty()) return;
+    if (!get_mgr || !create_sess) return;
+    // Commit tracked_tids only after Android accepts the list so a transient failure
+    // (e.g. a thread exiting mid-scan) is retried on the next scan. On Android 13 where
+    // setThreads is absent, replace the session when membership changes.
+    if (!session) {
+      void* mgr = get_mgr();
+      if (mgr) {
+        session = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
+        if (session) {
+          tracked_tids = tids;
+          say("ADPF hint session active for %zu GPU/display threads (P-cores=%d)", tracked_tids.size(), p_cpus);
+        }
+      }
+    } else if (tids != tracked_tids) {
+      if (set_threads) {
+        if (set_threads(session, tids.data(), tids.size()) == 0) tracked_tids = tids;
+      } else if (close_sess) {
+        void* mgr = get_mgr();
+        if (mgr) {
+          void* next = create_sess(mgr, tids.data(), tids.size(), 8333333LL);
+          if (next) {
+            close_sess(session);
+            session = next;
+            tracked_tids = tids;
+          }
+        }
+      }
+    }
+  }
+
+  void report_cpu_work(int64_t dur_ns) {
+    if (dur_ns <= 0) return;
+    // Skip the sample if scan_and_register() is updating the session so the IRQ service
+    // thread never stalls waiting for /proc scans or Android binder calls.
+    std::unique_lock<std::mutex> hold(lock, std::try_to_lock);
+    if (!hold.owns_lock()) return;
+    if (session && report_work) report_work(session, dur_ns);
+  }
+};
+
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
@@ -407,6 +587,7 @@ class Host {
     }
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+    perf_.init();
     service_ = std::thread([this] { service_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
@@ -423,6 +604,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    perf_.scan_and_register();
     return true;
   }
 
@@ -779,6 +961,15 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+    {
+      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+      perf_.boost_tid(tid, -8, true);
+      {
+        std::lock_guard<std::mutex> hold(perf_.lock);
+        perf_.service_tid = tid;
+      }
+      perf_.scan_and_register();
+    }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -787,6 +978,7 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      const int64_t work_t0 = GpuPerf::mono_ns();
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -825,25 +1017,28 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::lock_guard<std::mutex> hold(lock_);
-      bool completed = false;
-      for (auto& [id, c] : clients_) {
-        bool client_woke = false;
-        for (Queue& q : c->queues) {
-          volatile uint8_t* complete = region_ + q.create.complete_offset;
-          uint64_t producer = load64(complete + kProducer);
-          if (g_verbose) note_posted(*c, q);
-          if (producer == q.last_producer) continue;
-          completed |= note_completed(*c, q, complete, producer);
-          q.last_producer = producer;
-          if (producer != load64(complete + kConsumer)) {
-            c->wakes++;
-            client_woke = true;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        bool completed = false;
+        for (auto& [id, c] : clients_) {
+          bool client_woke = false;
+          for (Queue& q : c->queues) {
+            volatile uint8_t* complete = region_ + q.create.complete_offset;
+            uint64_t producer = load64(complete + kProducer);
+            if (g_verbose) note_posted(*c, q);
+            if (producer == q.last_producer) continue;
+            completed |= note_completed(*c, q, complete, producer);
+            q.last_producer = producer;
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              client_woke = true;
+            }
           }
+          if (client_woke) c->wakes_changed.notify_all();
         }
-        if (client_woke) c->wakes_changed.notify_all();
+        if (completed) queues_changed_.notify_all();
       }
-      if (completed) queues_changed_.notify_all();
+      perf_.report_cpu_work(GpuPerf::mono_ns() - work_t0);
     }
   }
 
@@ -1434,6 +1629,8 @@ class Host {
             c.queues.erase(it);
             queues_changed_.notify_all();
           }
+        } else {
+          perf_.scan_and_register();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -2894,6 +3091,7 @@ class Host {
 
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
+  GpuPerf perf_;
 };
 
 }  // namespace
