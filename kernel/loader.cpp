@@ -21,6 +21,7 @@
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
+#include "macho.h"
 #include "path.h"
 #include "signals.h"
 #include "trap.h"
@@ -696,14 +697,26 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (fd < 0) return darwin::err(errno);
   struct stat st;
   fstat(fd, &st);
-  uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
-      rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
+  uint8_t hdr[macho::kHeaderSize];
+  if (pread(fd, hdr, sizeof hdr, 0) != sizeof hdr) {
     close(fd);
     return 8;  // ENOEXEC
   }
-  uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
-  uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
+  const macho::Header header = macho::parse_header(hdr);
+  if (header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 ||
+      header.filetype != filetype) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  // The header states the command table's size; it has to be in the file, and the
+  // commands inside it (XNU checks both before it reads any command).
+  uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
+  if (st.st_size < 0 || !macho::commands_in_file(sizeofcmds, static_cast<uint64_t>(st.st_size))) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  std::vector<uint8_t> command_bytes(sizeofcmds);
+  uint8_t* cmds = command_bytes.data();
   if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
@@ -712,11 +725,14 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-      if (rd<uint32_t>(cmds + off) == 0x19) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
         uint64_t end = rd<uint64_t>(cmds + off + 24) + rd<uint64_t>(cmds + off + 32);
         if (end > total) total = end;
       }
-      off += rd<uint32_t>(cmds + off + 4);
+      off += size;
     }
     uint64_t aligned_total = vm::round_up(total);
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
@@ -724,11 +740,14 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     dyld_tramp = slide + aligned_total;
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-    uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
-    if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) { close(fd); return 8; }
+    if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
+        rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
     if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+      if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
       const uint8_t* c = cmds + off;
       char name[17] = {};
       memcpy(name, c + 8, 16);
