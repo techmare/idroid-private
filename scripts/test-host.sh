@@ -17,8 +17,11 @@ case "$TARGET" in
 esac
 mkdir -p build/host
 if [ -x "$CXX" ]; then
+  # --gc-sections: the test calls into the kernel's own files, and drops what it does not.
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/locktest.cpp kernel/shm.cpp -o build/host/locktest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
+    -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
