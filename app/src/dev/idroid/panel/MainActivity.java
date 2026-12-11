@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private GuestQuickActions quickActions;
     private HomeReady homeReady;
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
@@ -84,6 +85,8 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
+        if (!watch) quickActions = new GuestQuickActions(this);
+        if (savedInstanceState == null) handleQuickActions(getIntent());
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -91,7 +94,16 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         Installer.handle(this, intent);
+        handleQuickActions(intent);
     }
+
+    private void handleQuickActions(android.content.Intent intent) {
+        if (quickActions == null || !GuestQuickActions.ACTION.equals(intent.getAction())) return;
+        if (hasWindowFocus()) quickActions.show();
+        else pendingQuickActions = true;
+    }
+
+    private boolean pendingQuickActions;
 
     /** A completed back with no left-edge gesture takes iOS Home, or leaves an empty panel. */
     private void backWithoutGesture() {
@@ -287,6 +299,8 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        pendingQuickActions = false;
+        if (quickActions != null) quickActions.close();
         super.onPause();
     }
 
@@ -294,6 +308,10 @@ public final class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            if (pendingQuickActions) {
+                pendingQuickActions = false;
+                quickActions.show();
+            }
             applyImmersiveMode();
         } else {
             View decor = getWindow().peekDecorView();

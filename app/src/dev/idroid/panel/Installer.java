@@ -139,15 +139,21 @@ final class Installer {
 
     /** A byte into the daemon's FIFO; nothing if nobody reads it (iOS not running yet). */
     private static void wake(File fifo) {
+        signal(fifo, (byte)'\n');
+    }
+
+    static boolean quickAction(Context c, byte command) {
+        return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
+    }
+
+    private static boolean signal(File fifo, byte command) {
         try {
-            FileDescriptor fd = Os.open(fifo.getPath(), OsConstants.O_WRONLY | OsConstants.O_NONBLOCK, 0);
-            try {
-                Os.write(fd, new byte[] {'\n'}, 0, 1);
-            } finally {
-                Os.close(fd);
-            }
+            FileDescriptor fd = Os.open(fifo.getPath(), OsConstants.O_WRONLY | OsConstants.O_NONBLOCK | OsConstants.O_NOFOLLOW, 0);
+            try { return OsConstants.S_ISFIFO(Os.fstat(fd).st_mode) && Os.write(fd, new byte[]{command}, 0, 1) == 1; }
+            finally { Os.close(fd); }
         } catch (ErrnoException | IOException e) {
-            Log.i(TAG, "installer not running (" + e.getMessage() + "): it looks when iOS starts");
+            Log.i(TAG, "Guest FIFO unavailable: " + e.getMessage());
+            return false;
         }
     }
 

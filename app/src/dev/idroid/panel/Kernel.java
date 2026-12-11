@@ -212,6 +212,13 @@ final class Kernel {
         Device.select(c, d);
     }
 
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
+        switchTo(c, Device.PHONE);
+        boot(c);
+    }
+
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         killAll();
