@@ -73,31 +73,33 @@ struct Guard {
   ~Guard() { g_lock.clear(std::memory_order_release); }
 };
 
-// Returns the first used page index in [p, p + n), or UINT64_MAX if all n pages are free.
-uint64_t first_used_in_range(uint64_t p, uint64_t n) {
+// Returns the first page index in [p, p + n) whose bit is `v` (used when v, free when not),
+// or UINT64_MAX if every one of them is the other.
+uint64_t first_bit_in_range(uint64_t p, uint64_t n, bool v) {
+  const uint64_t flip = v ? 0 : ~0ull;  // a free bit becomes a 1
   uint64_t end = p + n;
   uint64_t w = p >> 6, w_end = end >> 6;
   if (w == w_end) {
     uint64_t mask = ((1ull << n) - 1) << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    return v ? (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v)) : UINT64_MAX;
+    uint64_t x = (g_bits[w] ^ flip) & mask;
+    return x ? (w << 6) + static_cast<uint64_t>(__builtin_ctzll(x)) : UINT64_MAX;
   }
   if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    if (v) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
+    uint64_t x = (g_bits[w] ^ flip) & (~0ull << (p & 63));
+    if (x) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(x));
     ++w;
   }
   for (; w < w_end; ++w) {
-    if (g_bits[w]) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(g_bits[w]));
+    uint64_t x = g_bits[w] ^ flip;
+    if (x) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(x));
   }
   if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    uint64_t v = g_bits[w_end] & mask;
-    if (v) return (w_end << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
+    uint64_t x = (g_bits[w_end] ^ flip) & ((1ull << (end & 63)) - 1);
+    if (x) return (w_end << 6) + static_cast<uint64_t>(__builtin_ctzll(x));
   }
   return UINT64_MAX;
 }
+uint64_t first_used_in_range(uint64_t p, uint64_t n) { return first_bit_in_range(p, n, true); }
 
 void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
@@ -336,15 +338,26 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 }
 
 int protect(uint64_t a, uint64_t size, int prot) {
+  if (!size) return 0;  // as XNU: mach_vm_protect of an empty range is a success that changes nothing
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
-  if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
+  {
+    Guard g;
+    uint64_t p = (addr - kGuestLo) / kPage, n = len / kPage;
+    // XNU's vm_map_protect: a free first page, or a hole with a mapping after it before the
+    // range's end, is KERN_INVALID_ADDRESS. A hole at the end is not: nothing is mapped after
+    // it, and the walk stops at the end of the range.
+    uint64_t hole = first_bit_in_range(p, n, false);
+    if (hole != UINT64_MAX && (hole == p || first_bit_in_range(hole, p + n - hole, true) != UINT64_MAX))
+      return 1;
+  }
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::on_protect(addr, len, prot);
   return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {
+  if (!size) return 0;  // as XNU: mach_vm_deallocate of an empty range deallocates nothing
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (len && range_in_guest(addr, len)) release(addr, len);
   return 0;

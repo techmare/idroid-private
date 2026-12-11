@@ -21,6 +21,8 @@ if [ -x "$CXX" ]; then
     tests/host/locktest.cpp kernel/shm.cpp -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -I kernel tests/host/vmtest.cpp kernel/vm.cpp -o build/host/vmtest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
@@ -28,13 +30,20 @@ elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
+# vmtest needs nothing of Android's: without the NDK, this machine's compiler builds it.
+if [ "$TARGET" = local ] && [ ! -x build/host/vmtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -I kernel \
+    tests/host/vmtest.cpp kernel/vm.cpp -o build/host/vmtest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod 755 build/host/locktest build/host/pathtest
   build/host/pathtest
+  build/host/vmtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/vmtest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
+adb shell /data/local/tmp/idroid/vmtest
 adb shell /data/local/tmp/idroid/locktest
