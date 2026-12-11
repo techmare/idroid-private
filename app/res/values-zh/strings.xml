@@ -82,6 +82,9 @@
     <string name="firmware_waiting">连接中断，%1$d 秒后重试…</string>
     <string name="firmware_verifying">正在校验下载的文件…</string>
     <string name="firmware_paused">已暂停</string>
+    <string name="firmware_cancel">取消下载</string>
+    <string name="firmware_cancel_detail">已下载的 %1$s 将被删除，下次需要从头开始下载。</string>
+    <string name="firmware_cancel_confirm">删除</string>
     <string name="firmware_error">下载失败：%1$s</string>
     <string name="firmware_no_space">可用存储不足</string>
     <string name="firmware_downloaded">固件已下载并校验。</string>
