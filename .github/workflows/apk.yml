@@ -28,7 +28,7 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, jailbreak]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -83,13 +83,19 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          # techmare: GitHub-hosted Mac. Take the pinned Xcode if the image has it, else the newest 27.x.
+          ls -d /Applications/Xcode*.app || true
+          X="/Applications/Xcode_${XCODE_VERSION}.app"
+          [ -d "$X" ] || X="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$X" ] && [ -d "$X" ] || { echo "::error::no Xcode 27 on this runner"; exit 1; }
+          echo "using $X"
+          DEVELOPER_DIR="$X/Contents/Developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
 
@@ -332,6 +338,8 @@ jobs:
 
       - name: APK
         id: apk
+        env:
+          VERSION_NAME: 0.9-jb-${{ github.run_number }}
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
