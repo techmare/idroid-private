@@ -1287,14 +1287,9 @@ class Host {
     return true;
   }
 
-  // A pipeline the device would not make: what draws with it stays blank or garbled (a
-  // wallpaper, a widget), or its process aborts. Said without --verbose, with the client and
-  // the function, at most 64 times a run.
-  void pipeline_refused(const std::string& client, uint32_t type, const uint8_t* message, uint64_t size,
-                        uint32_t status) {
-    static std::atomic<uint32_t> refused{0};
-    uint32_t n = ++refused;
-    if (n > 64) return;
+  // The function a pipeline create names: a render pipeline's fragment function, a compute
+  // pipeline's kernel. Empty for any other message, or where the name lies outside it.
+  static std::string pipeline_function_name(uint32_t type, const uint8_t* message, uint64_t size) {
     std::string name;
     if (type == RGFX_CMD_RENDER_PIPELINE_CREATE && size >= sizeof(RgfxRenderPipelineCreate)) {
       RgfxRenderPipelineCreate m;
@@ -1307,6 +1302,45 @@ class Host {
       if (m.name_offset <= size && m.name_len <= size - m.name_offset)
         name.assign(reinterpret_cast<const char*>(message) + m.name_offset, m.name_len);
     }
+    return name;
+  }
+
+  // A create or destroy that held its caller for kSlowSubmitMicros or more: the frame that
+  // waits on it is late. Said without --verbose, with the client, the message type, the
+  // pipeline's function and its key (the same key across runs: one that is slow again after a
+  // restart was not answered from the pipeline cache), at most kSlowSubmitLines times a run.
+  static constexpr uint64_t kSlowSubmitMicros = 5000;
+  static constexpr uint32_t kSlowSubmitLines = 400;
+  void submit_slow(const std::string& client, const uint8_t* message, uint64_t size, uint64_t micros) {
+    static std::atomic<uint32_t> slow{0};
+    static std::atomic<uint64_t> slow_micros{0};
+    const uint32_t n = ++slow;
+    const uint64_t total = slow_micros += micros;
+    if (n > kSlowSubmitLines) return;
+    uint32_t type = 0;
+    if (size >= sizeof type) memcpy(&type, message, sizeof type);
+    const bool pipeline = rgfxSubmitIsPipelineCreate(type);
+    uint64_t key = 0;
+    if (pipeline) pipeline_refusal_key(type, message, size, &key);
+    const std::string name = pipeline_function_name(type, message, size);
+    say("slow submit: client %s, type %u%s%s%s, %.1f ms (key %016llx); %u slow so far, %.0f ms in all%s",
+        client.c_str(), type,
+        type == RGFX_CMD_RENDER_PIPELINE_CREATE ? " render pipeline"
+        : type == RGFX_CMD_COMPUTE_PIPELINE_CREATE ? " compute pipeline"
+        : pipeline ? " pipeline" : "",
+        name.empty() ? "" : " ", name.c_str(), micros / 1e3, (unsigned long long)key, n, total / 1e3,
+        n == kSlowSubmitLines ? " (no more of these this run)" : "");
+  }
+
+  // A pipeline the device would not make: what draws with it stays blank or garbled (a
+  // wallpaper, a widget), or its process aborts. Said without --verbose, with the client and
+  // the function, at most 64 times a run.
+  void pipeline_refused(const std::string& client, uint32_t type, const uint8_t* message, uint64_t size,
+                        uint32_t status) {
+    static std::atomic<uint32_t> refused{0};
+    uint32_t n = ++refused;
+    if (n > 64) return;
+    const std::string name = pipeline_function_name(type, message, size);
     say("pipeline refused: client %s, %s pipeline %s: status %u%s", client.c_str(),
         type == RGFX_CMD_RENDER_PIPELINE_CREATE ? "render" : type == RGFX_CMD_COMPUTE_PIPELINE_CREATE ? "compute" : "other",
         name.empty() ? "(unnamed)" : name.c_str(), status, n == 64 ? " (no more of these this run)" : "");
@@ -1535,12 +1569,17 @@ class Host {
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
-    const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // A Submit (an object's create or destroy) is timed with or without --verbose: a slow one is
+    // a frame's stall and is said by submit_slow.
+    const bool submit = rq.op == gpulink::kMethod && rq.selector == kRgfxAccelMethodSubmit;
+    const bool timed = g_verbose || submit;
+    const auto began = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
     const uint64_t took =
-        g_verbose
+        timed
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
             : 0;
+    if (submit && took >= kSlowSubmitMicros) submit_slow(c.name, struct_in, rq.struct_in_size, took);
     std::lock_guard<std::mutex> hold(lock_);
     if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
     if (g_verbose) note_call(c, rq.op, rq.selector, took);
