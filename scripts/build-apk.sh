@@ -51,7 +51,7 @@ RENAME=""
 if [ "$APP_ID" != dev.idroid.panel ]; then
   MANIFEST="$O/AndroidManifest.xml"
   sed -e "s/\"dev\.idroid\.panel\./\"$APP_ID./g" \
-      -e "0,/android:label=\"iDroid\"/s//android:label=\"iDroid (${IDROID_APP_LABEL:-$APP_ID})\"/" \
+      -e "0,/android:label=\"iDroid\"/s//android:label=\"iDroid ${IDROID_APP_LABEL:-$APP_ID}\"/" \
       app/AndroidManifest.xml > "$MANIFEST"
   RENAME="--rename-manifest-package $APP_ID"
 fi
