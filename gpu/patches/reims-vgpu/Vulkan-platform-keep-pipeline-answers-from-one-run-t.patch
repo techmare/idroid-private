@@ -26,7 +26,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  1 file changed, 31 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index a2eaba75a622cee7d0ad32f3ec653f5cbd45cd9b..09a89126921febeb3257746559a89d36e9cc097b 100644
+index e38fb30b487ed4e782918630cf5312b85522770b..8faef930c6f9dbb772a4241bc206b0d38092e37d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -3920,6 +3920,37 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
