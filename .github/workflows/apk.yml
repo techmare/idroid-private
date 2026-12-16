@@ -336,6 +336,11 @@ jobs:
           IDROID_APP_ID: ${{ startsWith(github.ref, 'refs/heads/perf/') && 'dev.idroid.panel.perf' || '' }}
           IDROID_APP_LABEL: Perf
         run: |
+          # techmare: this repository has only the older version tags. A perf/** build takes
+          # upstream's (into this runner only, never pushed), so it says 0.9-N as upstream's does.
+          if [ -n "$IDROID_APP_ID" ]; then
+            git fetch -q --no-tags https://github.com/tiann/iDroid 'refs/tags/v*:refs/tags/v*' || true
+          fi
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
