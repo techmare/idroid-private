@@ -40,10 +40,40 @@ APKSIGNER="$(tool "$BT/apksigner")"
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
-"$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+# The application ID: dev.idroid.panel, or IDROID_APP_ID for a build installed beside it (its own
+# data, its own GPU socket, its own providers). The classes stay in dev.idroid.panel either way:
+# aapt2 renames only the manifest's package, and AppId.ID (generated here) names everything the
+# app derives from the ID (app/src/dev/idroid/panel/AppId.java).
+APP_ID="${IDROID_APP_ID:-dev.idroid.panel}"
+case "$APP_ID" in *[!a-z0-9_.]*|.*|*.|*..*) echo "build-apk.sh: IDROID_APP_ID $APP_ID is no package name"; exit 1 ;; esac
+MANIFEST=app/AndroidManifest.xml
+RENAME=""
+if [ "$APP_ID" != dev.idroid.panel ]; then
+  MANIFEST="$O/AndroidManifest.xml"
+  sed -e "s/\"dev\.idroid\.panel\./\"$APP_ID./g" \
+      -e "0,/android:label=\"iDroid\"/s//android:label=\"iDroid (${IDROID_APP_LABEL:-$APP_ID})\"/" \
+      app/AndroidManifest.xml > "$MANIFEST"
+  RENAME="--rename-manifest-package $APP_ID"
+fi
+# The resources, with the shortcuts' target package the installed one where it is renamed.
+RES=app/res
+if [ "$APP_ID" != dev.idroid.panel ]; then
+  RES="$O/res"
+  cp -R app/res "$RES"
+  sed -i.orig "s/android:targetPackage=\"dev\.idroid\.panel\"/android:targetPackage=\"$APP_ID\"/" "$RES/xml/shortcuts.xml"
+  rm -f "$RES/xml/shortcuts.xml.orig"
+fi
+"$BT/aapt2" compile --dir "$RES" -o "$O/res.zip"
+# AppId.java names the ID; a renamed build compiles a copy naming its own in its place.
+SRC_SKIP=""
+if [ "$APP_ID" != dev.idroid.panel ]; then
+  mkdir -p "$O/gen/dev/idroid/panel"
+  sed "s/\"dev\.idroid\.panel\"/\"$APP_ID\"/" app/src/dev/idroid/panel/AppId.java > "$O/gen/dev/idroid/panel/AppId.java"
+  SRC_SKIP=app/src/dev/idroid/panel/AppId.java
+fi
+"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$MANIFEST" --java "$O/gen" $RENAME \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
-javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
+javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java' ! -path "${SRC_SKIP:-/}")
 # d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
 # wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
 # may carry, and the app's classes are more than that.

@@ -331,6 +331,10 @@ jobs:
 
       - name: APK
         id: apk
+        # techmare: a perf/** build installs beside the official app (its own ID, data and name).
+        env:
+          IDROID_APP_ID: ${{ startsWith(github.ref, 'refs/heads/perf/') && 'dev.idroid.panel.perf' || '' }}
+          IDROID_APP_LABEL: Perf
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
