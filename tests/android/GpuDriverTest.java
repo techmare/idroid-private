@@ -54,6 +54,9 @@ public class GpuDriverTest {
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
     }
 
+    // The GPU host's socket, as the build's application ID names it (AppId).
+    private static final String SOCKET = "@" + AppId.ID + ".gpu";
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
@@ -66,17 +69,17 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
-                    "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
+                    "--gpu", SOCKET, "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
             if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("no ISP");
-            List<String> noCapture = Arrays.asList("--gpu", "@dev.idroid.panel.gpu",
+            List<String> noCapture = Arrays.asList("--gpu", SOCKET,
                     "--gpu-not", "cameracaptured");
             if (!Gpu.serviceOptions(home, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
             Files.createDirectories(isp.getParentFile().toPath());
             Files.createFile(isp.toPath());
             if (!Gpu.serviceOptions(home, true, false).equals(expected)) throw new AssertionError("off, restricted");
             if (!Gpu.serviceOptions(home, false, false).equals(noCapture)) throw new AssertionError("off, full");
-            if (!Gpu.serviceOptions(home, false, true).equals(Arrays.asList("--gpu", "@dev.idroid.panel.gpu")))
+            if (!Gpu.serviceOptions(home, false, true).equals(Arrays.asList("--gpu", SOCKET)))
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
             if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
