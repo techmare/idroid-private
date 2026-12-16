@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 22:05:21 +0000
+Subject: [PATCH] Vulkan platform: keep pipeline answers from one run to the
+ next
+
+The graphics lane keeps the answers to keyed pipeline creates in a file under
+the identity the platform gives (PipelineAnswers), so the guest's first
+process after a restart gets an equal create's answer at once and the create
+is translated behind it. No platform gave an identity, so every run started
+from none: gpu-host logs "pipeline answers: 0 from earlier runs" at each
+start, and every pipeline iOS's system UI draws with is translated again
+while its frame waits.
+
+Give rt's identity as the trait's docs describe it: metal2vulkan's
+semantics, artifact and runtime versions, the translation profile's
+fingerprint, and the driver's vendor, device, driver and API versions and
+pipeline cache UUID. A new translator, profile or driver starts from none,
+and the lane's own identity adds this library's build. A kept answer the
+device later refuses or answers otherwise is dropped (observe), as before.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ .../src/rt_platform/device.rs                 | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index a2eaba75a622cee7d0ad32f3ec653f5cbd45cd9b..09a89126921febeb3257746559a89d36e9cc097b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3920,6 +3920,37 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         true
+     }
+ 
++    /// What decides rt's answer to a pipeline create of an unchanged descriptor and functions, as
++    /// the trait says the Vulkan platform's is: the translator's output-semantics, artifact and
++    /// runtime versions, the translation profile's fingerprint (every limit, feature and format the
++    /// translator compiles for), and the driver below it (its vendor, device, driver and API
++    /// versions and its pipeline cache UUID, which a driver changes with its compiler). A new
++    /// translator, profile or driver is another identity, so no answer kept under one reaches
++    /// another; the graphics lane adds this library's build ([`PipelineAnswers`]'s identity).
++    ///
++    /// [`PipelineAnswers`]: ../../../reims_vgpu/graphics/answers/struct.PipelineAnswers.html
++    fn pipeline_answers_identity(&self) -> Option<Vec<u8>> {
++        let raw = self.rt.raw();
++        // SAFETY: as above.
++        let properties =
++            unsafe { (raw.instance).get_physical_device_properties(raw.physical_device) };
++        let mut identity = b"reims-vgpu rt pipeline answers 1\0".to_vec();
++        for word in [
++            metal2vulkan::cache::SEMANTICS_VERSION,
++            metal2vulkan::cache::ARTIFACT_FORMAT_VERSION,
++            metal2vulkan::cache::RUNTIME_VERSION,
++            properties.vendor_id,
++            properties.device_id,
++            properties.driver_version,
++            properties.api_version,
++        ] {
++            identity.extend_from_slice(&word.to_le_bytes());
++        }
++        identity.extend_from_slice(&properties.pipeline_cache_uuid);
++        identity.extend_from_slice(&self.rt.translator().profile_fingerprint());
++        Some(identity)
++    }
++
+     /// [`buffer::of_desc`]'s: nil where Metal or rt refuses it, counted, the deallocator then
+     /// dropped unrun.
+     fn new_buffer(

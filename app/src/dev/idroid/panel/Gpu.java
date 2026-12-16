@@ -689,6 +689,9 @@ final class Gpu {
         File cacheDir = new File(dir, ".cache");
         deleteTree(new File(cacheDir, "reims-vgpu-rt"));
         deleteTree(new File(cacheDir, "mesa"));
+        // The pipeline answers kept from earlier runs: their keys are the guest bundle's, which
+        // the files' identity (the host's build and driver) does not name.
+        deleteTree(new File(cacheDir, "reims-vgpu-pipeline-answers"));
         try (FileOutputStream out = new FileOutputStream(marker)) {
             out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
